@@ -24,6 +24,12 @@ Environment:
 #include "internal.h"
 #include "device.tmh"
 
+//
+// WinFPC: path helpers for locating the staged trustlet images.
+//
+#include <string.h>
+#include <strsafe.h>
+
 #pragma warning(disable : 4189)
 
 DWORD WINAPI
@@ -271,10 +277,12 @@ CBiometricDevice::OnPrepareHardware(
 Routine Description:
 
     This routine is invoked to ready the driver
-    to talk to hardware. It opens the handle to the 
-    device and talks to it using the WINUSB interface.
-    It invokes WINUSB to discver the interfaces and stores
-    the information related to bulk endpoints.
+    to talk to hardware.
+
+    WinFPC: the sensor itself is owned by the secure world; the HLOS side
+    of the device is the secure-channel session. Bring-up therefore loads
+    the fingerprint trustlet and initializes its sensor path instead of
+    enumerating USB pipes.
 
 Arguments:
 
@@ -286,110 +294,18 @@ Return Value:
 
 --*/
 {
-    PWSTR deviceName = NULL;
-    DWORD deviceNameCch = 0;
-
-    HRESULT hr;
+    HRESULT hr = S_OK;
 
     //
-    // Get the device name.
-    // Get the length to allocate first
+    // Load the fingerprint trustlet and wake the sensor path inside it.
     //
 
-    hr = m_FxDevice->RetrieveDeviceName(NULL, &deviceNameCch);
+    hr = ConnectTrustzone();
 
-    if (FAILED(hr))
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, 
-                    BIOMETRIC_TRACE_DEVICE, 
-                    "%!FUNC! Cannot get device name %!hresult!",
-                    hr
-                    );
-    }
-
-    //
-    // Allocate the buffer
-    //
-
-    if (SUCCEEDED(hr))
-    {
-        deviceName = (PWSTR) malloc(deviceNameCch * sizeof (WCHAR));
-
-        if (deviceName == NULL)
-        {
-            hr = E_OUTOFMEMORY;
-        }
-    }
-
-    //
-    // Get the actual name
-    //
-
-    if (SUCCEEDED(hr))
-    {
-        hr = m_FxDevice->RetrieveDeviceName(deviceName, &deviceNameCch);
-
-        if (FAILED(hr))
-        {
-            TraceEvents(TRACE_LEVEL_ERROR, 
-                        BIOMETRIC_TRACE_DEVICE, 
-                        "%!FUNC! Cannot get device name %!hresult!",
-                        hr
-                        );
-        }
-    }
-
-    if (SUCCEEDED(hr))
-    {
-        TraceEvents(TRACE_LEVEL_INFORMATION, 
-                    BIOMETRIC_TRACE_DEVICE, 
-                    "%!FUNC! Device name %S",
-                    deviceName
-                    );
-    }
-
-    //
-    // Create USB I/O Targets and configure them
-    //
-
-    if (SUCCEEDED(hr))
-    {
-        hr = CreateUsbIoTargets();
-    }
-
-    if (SUCCEEDED(hr))
-    {
-        ULONG length = sizeof(m_Speed);
-
-        hr = m_pIUsbTargetDevice->RetrieveDeviceInformation(DEVICE_SPEED, 
-                                                            &length,
-                                                            &m_Speed);
-        if (FAILED(hr)) 
-        {
-            TraceEvents(TRACE_LEVEL_ERROR, 
-                        BIOMETRIC_TRACE_DEVICE, 
-                        "%!FUNC! Cannot get usb device speed information %!HRESULT!",
-                        hr
-                        );
-        }
-    }
-
-    if (SUCCEEDED(hr)) 
-    {
-        TraceEvents(TRACE_LEVEL_INFORMATION, 
-                    BIOMETRIC_TRACE_DEVICE, 
-                    "%!FUNC! Speed - %x\n",
-                    m_Speed
-                    );
-    }
-
-    //
-    // Setup power-management settings on the device.
-    //
-
-    if (SUCCEEDED(hr))
-    {
-        hr = SetPowerManagement();
+    if (SUCCEEDED(hr)) {
+        TraceEvents(TRACE_LEVEL_INFORMATION,
+                    BIOMETRIC_TRACE_DEVICE,
+                    "%!FUNC! fingerprint trustlet session established");
     }
 
     //
@@ -400,31 +316,6 @@ Return Value:
     if (SUCCEEDED(hr))
     {
         m_IoQueue->Start();
-    }
-
-    if (SUCCEEDED(hr))
-    {
-        //
-        // If the device stack allows read to remain pending across power-down
-        // and up, it can be initiated during OnPrepareHardware
-        //
-        // If the device stack doesn't allow the read to remain pending (i.e. it
-        // cancels the pending read during power transition) driver will have to
-        // stop sending pending read during D0Exit and re-initiate it during
-        // D0Entry
-        //
-        // USB core actually doesn't allow read to remain pending across power
-        // transition but WinUSB does. Since we are layered above WinUSB we don't 
-        // need to manage pending read across power transitions.
-        //
-        
-        hr = InitiatePendingRead();
-    }
-
-    if (deviceName)
-    {
-        free(deviceName);
-        deviceName = NULL;
     }
 
     return hr;
@@ -469,6 +360,11 @@ Return Value:
     //
 
     m_IoQueue->StopSynchronously();
+
+    //
+    // WinFPC: park the trustlet session before anything else goes away.
+    //
+    DisconnectTrustzone();
 
     //
     // Delete USB Target Device WDF Object, this will in turn
@@ -1122,6 +1018,164 @@ CBiometricDevice::GetIoRequestParams(
     }
 }
 
+//
+// Locate the directory this driver package runs from. The trustlet image
+// ships next to the driver binary, so deriving the path from our own
+// module works regardless of which DriverStore folder Windows picked.
+//
+extern "C" IMAGE_DOS_HEADER __ImageBase;
+
+static
+BOOLEAN
+GetPackageDirectory(
+    _Out_writes_(PathChars) PWSTR Path,
+    _In_ ULONG PathChars
+    )
+{
+    WCHAR modulePath[MAX_PATH];
+
+    if (GetModuleFileNameW((HMODULE)&__ImageBase,
+                           modulePath,
+                           ARRAYSIZE(modulePath)) == 0) {
+        return FALSE;
+    }
+
+    PWSTR lastSlash = wcsrchr(modulePath, L'\\');
+    if (lastSlash == NULL) {
+        return FALSE;
+    }
+    *lastSlash = L'\0';
+
+    return SUCCEEDED(StringCchCopyW(Path, PathChars, modulePath));
+}
+
+HRESULT
+CBiometricDevice::ConnectTrustzone(
+    VOID
+    )
+{
+    //
+    // Trustlet candidates, in preference order. The Android HAL on this
+    // board starts the fpccet image; the Windows tree extension INF
+    // registers fingerpr. Both ship in the driver package, so try each
+    // until the secure world accepts a load.
+    //
+    struct {
+        PCSTR  Name;
+        PCWSTR File;
+    } const candidates[2] = {
+        { "fingerpr", L"fingerpr.mbn" },
+        { "fpccet",   L"fpccet.mbn"   },
+    };
+
+    HRESULT hr;
+    WCHAR imageDir[MAX_PATH];
+
+    if (!GetPackageDirectory(imageDir, ARRAYSIZE(imageDir))) {
+        return E_FAIL;
+    }
+
+    hr = m_SecureChannel.Connect();
+    if (FAILED(hr)) {
+        TraceEvents(TRACE_LEVEL_ERROR,
+                    BIOMETRIC_TRACE_DEVICE,
+                    "%!FUNC! no secure channel %!hresult!",
+                    hr);
+        return hr;
+    }
+
+    UINT32 session = 0;
+
+    for (int i = 0; i < ARRAYSIZE(candidates); i++) {
+
+        WCHAR imagePath[MAX_PATH + 32];
+
+        if (FAILED(StringCchCopyW(imagePath, ARRAYSIZE(imagePath), imageDir)) ||
+            FAILED(StringCchCatW(imagePath, ARRAYSIZE(imagePath), L"\\"))   ||
+            FAILED(StringCchCatW(imagePath, ARRAYSIZE(imagePath), candidates[i].File))) {
+            return E_FAIL;
+        }
+
+        TraceEvents(TRACE_LEVEL_INFORMATION,
+                    BIOMETRIC_TRACE_DEVICE,
+                    "%!FUNC! loading trustlet %S (%S)",
+                    candidates[i].File, imagePath);
+
+        hr = m_SecureChannel.LoadTrustlet(candidates[i].Name,
+                                          imagePath,
+                                          &session);
+        if (SUCCEEDED(hr)) {
+            break;
+        }
+    }
+
+    if (FAILED(hr)) {
+        TraceEvents(TRACE_LEVEL_ERROR,
+                    BIOMETRIC_TRACE_DEVICE,
+                    "%!FUNC! no trustlet image accepted %!hresult!",
+                    hr);
+        return hr;
+    }
+
+    hr = m_FpcTee.Attach(&m_SecureChannel, session);
+    if (FAILED(hr)) {
+        m_SecureChannel.UnloadTrustlet(session);
+        return hr;
+    }
+
+    //
+    // Bring the sensor path inside the trustlet up, then the biometric
+    // (enroll/identify) layer on top of it.
+    //
+
+    hr = m_FpcTee.SensorInit();
+    if (FAILED(hr)) {
+        TraceEvents(TRACE_LEVEL_ERROR,
+                    BIOMETRIC_TRACE_DEVICE,
+                    "%!FUNC! trustlet sensor init failed %!hresult!",
+                    hr);
+        m_FpcTee.Attach(NULL, 0);
+        m_SecureChannel.UnloadTrustlet(session);
+        return hr;
+    }
+
+    hr = m_FpcTee.BioInit();
+    if (FAILED(hr)) {
+        TraceEvents(TRACE_LEVEL_ERROR,
+                    BIOMETRIC_TRACE_DEVICE,
+                    "%!FUNC! trustlet bio init failed %!hresult!",
+                    hr);
+        m_FpcTee.SensorRelease();
+        m_FpcTee.Attach(NULL, 0);
+        m_SecureChannel.UnloadTrustlet(session);
+        return hr;
+    }
+
+    m_TzReady = TRUE;
+    return S_OK;
+}
+
+VOID
+CBiometricDevice::DisconnectTrustzone(
+    VOID
+    )
+{
+    if (!m_TzReady) {
+        return;
+    }
+
+    //
+    // Park the sensor, detach the protocol layer, then drop the trustlet
+    // session. Best effort only - the session goes away with the device
+    // regardless.
+    //
+    UINT32 session = m_FpcTee.SessionId();
+    m_FpcTee.SensorRelease();
+    m_FpcTee.Attach(NULL, 0);
+    m_SecureChannel.UnloadTrustlet(session);
+    m_TzReady = FALSE;
+}
+
 void
 CBiometricDevice::OnGetAttributes(
     _Inout_ IWDFIoRequest *FxRequest
@@ -1194,8 +1248,14 @@ CBiometricDevice::OnGetAttributes(
     sensorAttributes->WinBioVersion.MajorVersion = WINBIO_WBDI_MAJOR_VERSION;
     sensorAttributes->WinBioVersion.MinorVersion = WINBIO_WBDI_MINOR_VERSION;
     sensorAttributes->SensorType = WINBIO_TYPE_FINGERPRINT;
-    sensorAttributes->SensorSubType = WINBIO_FP_SENSOR_SUBTYPE_SWIPE;
-    sensorAttributes->Capabilities = WINBIO_CAPABILITY_SENSOR;
+    sensorAttributes->SensorSubType = WINBIO_FP_SENSOR_SUBTYPE_TOUCH;
+    //
+    // The sensor and matcher both live inside the trustlet; the HLOS side
+    // only ferries frames, so advertise the processing capability for the
+    // match-on-device arrangement.
+    //
+    sensorAttributes->Capabilities = WINBIO_CAPABILITY_SENSOR |
+                                     WINBIO_CAPABILITY_PROCESSING;
     sensorAttributes->SupportedFormatEntries = 1;
     sensorAttributes->SupportedFormat[0].Owner = WINBIO_ANSI_381_FORMAT_OWNER;
     sensorAttributes->SupportedFormat[0].Type= WINBIO_ANSI_381_FORMAT_TYPE;
@@ -1274,10 +1334,28 @@ CBiometricDevice::OnReset(
     }
 
     //
-    // This is a simulated device.  Nothing to do here except cancel the pending data
-    // collection I/O, if one exists.
+    // Cancel any pending data collection I/O first, then recycle the
+    // sensor path inside the trustlet. Reset failures surface through
+    // the payload HRESULT below.
     //
     CompletePendingRequest(HRESULT_FROM_WIN32(ERROR_CANCELLED), 0);
+
+    if (m_TzReady)
+    {
+        HRESULT tzHr;
+
+        m_FpcTee.SensorRelease();
+        tzHr = m_FpcTee.SensorInit();
+
+        if (FAILED(tzHr))
+        {
+            TraceEvents(TRACE_LEVEL_ERROR,
+                        BIOMETRIC_TRACE_DEVICE,
+                        "%!FUNC! trustlet sensor reinit failed %!hresult!",
+                        tzHr);
+            blankPayload->WinBioHresult = WINBIO_E_SENSOR_FAILURE;
+        }
+    }
 
     //
     // Fill in the OUT payload structure
@@ -1624,6 +1702,39 @@ CBiometricDevice::OnCaptureData(
     else if (captureParams->Flags != WINBIO_DATA_FLAG_RAW)
     {
         captureData->WinBioHresult = WINBIO_E_UNSUPPORTED_DATA_TYPE;
+    }
+
+    //
+    //
+    // WinFPC: run the capture round trip through the trustlet. The
+    // exchange blocks until the trustlet reports a finger event (or an
+    // error), which stands in for the interrupt-driven capture flow the
+    // Android HAL implements with the kernel GPIO node. Bring-up note:
+    // this executes on the dispatching thread; the queue runs parallel
+    // and WinBio keeps a single capture in flight, so the serialization
+    // is acceptable for now.
+    //
+    // The matcher lives inside the trustlet, so on success the raw frame
+    // is not exposed to the HLOS and the capture payload stays empty.
+    //
+    if (m_TzReady && captureData->WinBioHresult == WINBIO_E_NO_CAPTURE_DATA)
+    {
+        INT32 trustletStatus = 0;
+        HRESULT tzHr = m_FpcTee.CaptureImage(&trustletStatus);
+
+        if (SUCCEEDED(tzHr))
+        {
+            captureData->WinBioHresult = S_OK;
+            captureData->SensorStatus = WINBIO_SENSOR_READY;
+        }
+        else
+        {
+            TraceEvents(TRACE_LEVEL_ERROR,
+                        BIOMETRIC_TRACE_DEVICE,
+                        "%!FUNC! trustlet capture failed %!hresult! status %d",
+                        tzHr, trustletStatus);
+            captureData->SensorStatus = WINBIO_SENSOR_FAILURE;
+        }
     }
 
     //

@@ -148,8 +148,8 @@ typedef class CBiometricIoQueue *PCBiometricIoQueue;
 
 #define MYDRIVER_TRACING_ID      L"Microsoft\\UMDF\\Biometric USB Sample V1.0"
 
-#define SAMPLE_MANUFACTURER_NAME L"Biometric Sample Manufacturer"
-#define SAMPLE_MODEL_NAME L"Biometric Sample Model"
+#define SAMPLE_MANUFACTURER_NAME L"Fingerprint Cards AB"
+#define SAMPLE_MODEL_NAME L"FPC1020"
 #define SAMPLE_SERIAL_NUMBER L"000-000-000"
 
 

@@ -24,6 +24,11 @@ Environment:
 
 #pragma once
 
+//
+// WinFPC: trustzone session plumbing for the FPC trustlet.
+//
+#include "FpcTee.h"
+
 // 
 // TODO: Change this to match your device
 //
@@ -162,6 +167,15 @@ private:
     HANDLE                  m_SleepThread;
     CAPTURE_SLEEP_PARAMS    m_SleepParams;
 
+    //
+    // WinFPC: secure-channel session to the FPC trustlet. The channel
+    // owns the file handle; m_FpcTee formats the trustlet protocol on
+    // top of it once a session is loaded.
+    //
+    TzSecureChannel         m_SecureChannel;
+    FpcTee                  m_FpcTee;
+    BOOLEAN                 m_TzReady;
+
 //
 // Private methods.
 //
@@ -179,6 +193,22 @@ private:
 
     HRESULT
     CreateUsbIoTargets(
+        VOID
+        );
+
+    //
+    // WinFPC: bring the fingerprint trustlet up / down. Bring-up walks
+    // the driver package directory for the staged trustlet image, opens
+    // the secure channel, loads a session and initializes the sensor
+    // path inside the trustlet.
+    //
+    HRESULT
+    ConnectTrustzone(
+        VOID
+        );
+
+    VOID
+    DisconnectTrustzone(
         VOID
         );
 
