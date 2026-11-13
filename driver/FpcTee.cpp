@@ -165,23 +165,34 @@ FpcTee::Enrol(_Out_opt_ INT32 *TaStatus, _Out_opt_ UINT32 *Remaining)
 }
 
 HRESULT
-FpcTee::EndEnrol(_Out_opt_ UINT32 *TemplateId)
+FpcTee::EndEnrol(_Out_opt_ UINT32 *TemplateId, _Out_opt_ UINT32 *FingerId)
 {
-    UINT32 out[1] = {0};
+    UINT32 out[2] = {0, 0};
     HRESULT hr = Exchange(FPC_TEE_GROUP_BIO, 3, NULL, 0, out, sizeof(out), NULL);
-    if (SUCCEEDED(hr) && TemplateId != NULL) {
-        *TemplateId = out[0];
+    if (SUCCEEDED(hr)) {
+        if (TemplateId != NULL) {
+            *TemplateId = out[0];
+        }
+        if (FingerId != NULL) {
+            *FingerId = out[1];
+        }
     }
     return hr;
 }
 
 HRESULT
-FpcTee::Identify(_Out_opt_ INT32 *TaStatus, _Out_opt_ UINT32 *FingerId)
+FpcTee::Identify(_Out_opt_ INT32 *TaStatus, _Out_opt_ UINT32 *FingerId,
+                _Out_opt_ UINT32 *TemplateId)
 {
     UINT32 out[2] = {0, 0};
     HRESULT hr = Exchange(FPC_TEE_GROUP_BIO, 4, NULL, 0, out, sizeof(out), TaStatus);
-    if (SUCCEEDED(hr) && FingerId != NULL) {
-        *FingerId = out[0];
+    if (SUCCEEDED(hr)) {
+        if (FingerId != NULL) {
+            *FingerId = out[0];
+        }
+        if (TemplateId != NULL) {
+            *TemplateId = out[1];
+        }
     }
     return hr;
 }

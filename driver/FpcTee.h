@@ -83,8 +83,9 @@ public:
     //
     HRESULT BeginEnrol();
     HRESULT Enrol(_Out_opt_ INT32 *TaStatus, _Out_opt_ UINT32 *Remaining);
-    HRESULT EndEnrol(_Out_opt_ UINT32 *TemplateId);
-    HRESULT Identify(_Out_opt_ INT32 *TaStatus, _Out_opt_ UINT32 *FingerId);
+    HRESULT EndEnrol(_Out_opt_ UINT32 *TemplateId, _Out_opt_ UINT32 *FingerId);
+    HRESULT Identify(_Out_opt_ INT32 *TaStatus, _Out_opt_ UINT32 *FingerId,
+                     _Out_opt_ UINT32 *TemplateId);
 
     BOOL IsAttached() const { return m_Channel != NULL; }
 
