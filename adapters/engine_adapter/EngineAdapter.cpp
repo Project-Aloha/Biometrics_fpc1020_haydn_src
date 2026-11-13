@@ -100,39 +100,6 @@ SendVendorIoctl(
 //
 //-----------------------------------------------------------------------------
 
-static HRESULT
-SendVendorIoctl(
-    _In_ PWINBIO_PIPELINE Pipeline,
-    _In_ ULONG Code,
-    _In_reads_bytes_opt_(InputBytes) PVOID Input,
-    _In_ DWORD InputBytes,
-    _Out_writes_bytes_opt_(OutputBytes) PVOID Output,
-    _In_ DWORD OutputBytes,
-    _Out_opt_ LPDWORD Returned
-    )
-{
-    DWORD localReturned = 0;
-
-    if (Pipeline == NULL ||
-        Pipeline->SensorHandle == NULL ||
-        Pipeline->SensorHandle == INVALID_HANDLE_VALUE) {
-        return WINBIO_E_DEVICE_FAILURE;
-    }
-
-    if (!DeviceIoControl(Pipeline->SensorHandle,
-                         Code,
-                         Input, InputBytes,
-                         Output, OutputBytes,
-                         &localReturned,
-                         NULL)) {
-        return HRESULT_FROM_WIN32(GetLastError());
-    }
-
-    if (Returned != NULL) {
-        *Returned = localReturned;
-    }
-    return S_OK;
-}
 
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -654,6 +621,7 @@ EngineAdapterVerifyFeatureSet(
     PBFP_ENROLLMENT_RECORD payload = NULL;
     HRESULT hr;
 
+    UNREFERENCED_PARAMETER(SubFactor);
     UNREFERENCED_PARAMETER(HashValue);
     UNREFERENCED_PARAMETER(HashSize);
 
@@ -694,19 +662,20 @@ EngineAdapterVerifyFeatureSet(
         return S_OK;
     }
 
-    hr = Pipeline->StorageInterface->StorageAdapterQueryBySubject(
+    hr = Pipeline->StorageInterface->QueryBySubject(
             Pipeline,
             Identity,
             WINBIO_SUBTYPE_ANY);
     while (SUCCEEDED(hr)) {
-        hr = Pipeline->StorageInterface->StorageAdapterGetCurrentRecord(
+        hr = Pipeline->StorageInterface->GetCurrentRecord(
                 Pipeline,
-                &record);
+                record);
         if (FAILED(hr)) {
             break;
         }
 
-        if (record->PayloadBlobSize >= sizeof(BFP_ENROLLMENT_RECORD)) {
+        if (record != NULL &&
+            record->PayloadBlobSize >= sizeof(BFP_ENROLLMENT_RECORD)) {
             payload = (PBFP_ENROLLMENT_RECORD)record->PayloadBlob;
             if (payload->FingerId == result.FingerId) {
                 *Match = TRUE;
@@ -714,9 +683,7 @@ EngineAdapterVerifyFeatureSet(
             }
         }
 
-        hr = Pipeline->StorageInterface->StorageAdapterQueryNextRecord(
-                Pipeline,
-                &record);
+        hr = Pipeline->StorageInterface->NextRecord(Pipeline);
     }
 
     //
@@ -787,22 +754,23 @@ EngineAdapterIdentifyFeatureSet(
     //
 
     indexVector[0] = result.FingerId;
-    hr = Pipeline->StorageInterface->StorageAdapterQueryByContent(
+    hr = Pipeline->StorageInterface->QueryByContent(
             Pipeline,
-            1,
-            indexVector);
+            WINBIO_SUBTYPE_ANY,
+            indexVector,
+            1);
     if (FAILED(hr)) {
         return WINBIO_E_UNKNOWN_ID;
     }
 
-    hr = Pipeline->StorageInterface->StorageAdapterGetCurrentRecord(
+    hr = Pipeline->StorageInterface->GetCurrentRecord(
             Pipeline,
-            &record);
-    if (FAILED(hr)) {
+            record);
+    if (FAILED(hr) || record == NULL || record->Identity == NULL) {
         return WINBIO_E_UNKNOWN_ID;
     }
 
-    *Identity = record->Identity;
+    *Identity = *record->Identity;
     *SubFactor = record->SubFactor;
     return S_OK;
 }
@@ -975,16 +943,17 @@ EngineAdapterCheckForDuplicate(
     }
 
     indexVector[0] = result.FingerId;
-    hr = Pipeline->StorageInterface->StorageAdapterQueryByContent(
+    hr = Pipeline->StorageInterface->QueryByContent(
             Pipeline,
-            1,
-            indexVector);
+            WINBIO_SUBTYPE_ANY,
+            indexVector,
+            1);
     if (SUCCEEDED(hr)) {
-        hr = Pipeline->StorageInterface->StorageAdapterGetCurrentRecord(
+        hr = Pipeline->StorageInterface->GetCurrentRecord(
                 Pipeline,
-                &record);
-        if (SUCCEEDED(hr)) {
-            *Identity = record->Identity;
+                record);
+        if (SUCCEEDED(hr) && record != NULL && record->Identity != NULL) {
+            *Identity = *record->Identity;
             *SubFactor = record->SubFactor;
             *Duplicate = TRUE;
         }
@@ -1043,15 +1012,14 @@ EngineAdapterCommitEnrollment(
     indexVector[0] = commit.FingerId;
 
     RtlZeroMemory(&storageRecord, sizeof(storageRecord));
-    storageRecord.Identity = *Identity;
+    storageRecord.Identity = (PWINBIO_IDENTITY)Identity;
     storageRecord.SubFactor = SubFactor;
-    storageRecord.IndexVectorSize = 1;
+    storageRecord.IndexElementCount = 1;
     storageRecord.IndexVector = indexVector;
     storageRecord.PayloadBlobSize = sizeof(record);
-    storageRecord.PayloadBlob = (PUINT8)&record;
+    storageRecord.PayloadBlob = (PUCHAR)&record;
 
-    hr = Pipeline->StorageInterface->StorageAdapterAddRecord(Pipeline,
-                                                             &storageRecord);
+    hr = Pipeline->StorageInterface->AddRecord(Pipeline, &storageRecord);
     if (FAILED(hr)) {
         return hr;
     }

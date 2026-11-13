@@ -50,26 +50,23 @@ NOTES:
 //
 ///////////////////////////////////////////////////////////////////////////////
 typedef struct _WINIBIO_ENGINE_CONTEXT {
+
     //
-    // The following fields illustrate the kind of information 
-    // the Engine Adapter needs to keep in this structure:
+    // WinFPC runs the matcher inside the trustlet, so the engine
+    // adapter only tracks the collection state: how many presses the
+    // trustlet still wants, which print is being enrolled, and the
+    // identifiers handed back when a collection is committed or a
+    // frame matches an enrolled print.
     //
-    //      FeatureSet      - A processed description of a biometric
-    //                        sample.
-    //
-    //      Enrollment      - An object that tracks the current state
-    //                        of an in-progress enrollment operation.
-    //
-    //      Template        - A template either created from the Feature
-    //                        Set or from the Enrollment object.
-    //
-    //      Comparison      - An object that tracks the result of a
-    //                        one-to-one comparison between the Template
-    //                        and the Feature Set.
-    //
-    PVOID x;
-    PVOID y;
-    PVOID z;
+
+    BOOLEAN EnrollmentActive;
+    WINBIO_BIOMETRIC_SUBTYPE SubFactor;
+    DWORD Remaining;
+    DWORD TemplateId;
+    DWORD FingerId;
+
+    PVOID Reserved1;
+    PVOID Reserved2;
 
 } WINIBIO_ENGINE_CONTEXT, *PWINIBIO_ENGINE_CONTEXT;
 
