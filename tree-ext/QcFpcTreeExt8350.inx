@@ -7,16 +7,16 @@
 ;    QcFpcTreeExt8350.INX
 ;
 ;Abstract:
-;    Extension INF that teaches the platform TrEE device about the FPC
-;    fingerprint trustlet. The base TrEE driver enumerates additional
-;    secure services from device registry keys, so installing this
-;    extension alongside the trustlet image makes "fingerpr" loadable
-;    at boot through the Trusted Apps runtime (with the RPMB storage
-;    service in front of it).
+;    Extension INF that delivers the FPC fingerprint trustlet to the
+;    platform and teaches the TrEE device about it. The base TrEE driver
+;    enumerates additional secure services from device registry keys and
+;    loads registered apps at boot, so installing this extension beside
+;    the trustlet image brings "fingerpr" up with the Trusted Apps
+;    runtime (after the RPMB storage service).
 ;
-;    Pairs with the WinFPC WBDI driver: that driver loads the trustlet
-;    itself through the platform secure channel; this registration keeps
-;    the platform TrEE stack aware of the same image.
+;    Pairs with the WinFPC WBDI driver: that driver resolves the running
+;    trustlet instance by name and exchanges frames with it; this
+;    extension is the sole delivery vehicle for the image itself.
 ;
 ;--*/
 
