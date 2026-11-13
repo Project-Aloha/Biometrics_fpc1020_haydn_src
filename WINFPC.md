@@ -68,7 +68,7 @@ kernel driver):
 | `driver/TzSecureChannel.*` | secure-channel session helper (resolve/exchange) |
 | `driver/FpcTee.*` | fingerpr command layer: sensor init, capture, enroll, identify |
 | `driver/inc/FpcVendor.h` | vendor IOCTL contract shared with the engine adapter |
-| `adapters/` | WinBio adapters: engine (WinFPC), sensor/storage (built-in) |
+| `adapters/engine_adapter/` | WinFPC engine adapter (match-on-device flows) |
 | `tree-ext/` | TrEE extension INF: delivers + registers the fingerpr secure service |
 | `acpi/` *(untracked)* | board ASL: FPS1 device + PEP-F power resources |
 | `tools/` *(untracked)* | vendor-image utilities (mdt+b merger, INF packager) |
