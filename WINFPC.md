@@ -68,11 +68,27 @@ kernel driver):
 | `driver/TzSecureChannel.*` | secure-channel session helper (resolve/exchange) |
 | `driver/FpcTee.*` | fingerpr command layer: sensor init, capture, enroll, identify |
 | `driver/inc/FpcVendor.h` | vendor IOCTL contract shared with the engine adapter |
-| `adapters/engine_adapter/` | WinFPC engine adapter (match-on-device flows) |
+| `adapters/` | WinBio adapters: engine (WinFPC), sensor/storage (built-in) |
 | `tree-ext/` | TrEE extension INF: delivers + registers the fingerpr secure service |
 | `acpi/` *(untracked)* | board ASL: FPS1 device + PEP-F power resources |
 | `tools/` *(untracked)* | vendor-image utilities (mdt+b merger, INF packager) |
 | `ta-out/` *(untracked)* | merged trustlet images staged from the vendor set |
+
+## Installable driver package
+
+`tools/mkpkg.py` assembles `out/WinFpcDriver/` after a `Release|ARM64`
+build:
+
+| File | Role |
+|---|---|
+| `WinFpcDriver.inf` | rendered from the INX (ARM64) |
+| `WinFpcDriver.dll` | UMDF driver |
+| `EngineAdapter.dll` | WinBio engine adapter (match-on-device flows) |
+
+The INF has no catalog yet: test-sign the driver (or run with signature
+enforcement off) before `pnputil /add-driver ... /install`. Install the
+TrEE extension package (`tree-ext/out`) first — it ships the trustlet
+images the driver attaches to at boot.
 
 ## Bring-up order
 

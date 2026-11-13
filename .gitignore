@@ -19,3 +19,6 @@ build/
 *.err
 *.log
 .vs/
+
+# Installable driver package (tools/mkpkg.py)
+/out/
