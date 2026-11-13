@@ -11,7 +11,6 @@
 //
 
 #include "internal.h"
-#include "TzSecureChannel.tmh"
 
 #include <setupapi.h>
 #include <initguid.h>

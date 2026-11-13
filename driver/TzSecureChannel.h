@@ -43,12 +43,12 @@
 // Control codes. Device category 50001, function ids observed on the
 // shipping SM8350 driver set.
 //
-#define TZ_SCM_DEVICE_CATEGORY   50001L
+#define TZ_SCM_DEVICE_CATEGORY   50001u
 
 #define TZ_IOCTL_APP_RESOLVE \
-    CTL_CODE(TZ_SCM_DEVICE_CATEGORY, 0x1017, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(TZ_SCM_DEVICE_CATEGORY, 0x1017u, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define TZ_IOCTL_APP_EXCHANGE \
-    CTL_CODE(TZ_SCM_DEVICE_CATEGORY, 0x1019, METHOD_NEITHER,  FILE_ANY_ACCESS)
+    CTL_CODE(TZ_SCM_DEVICE_CATEGORY, 0x1019u, METHOD_NEITHER,  FILE_ANY_ACCESS)
 
 //
 // On-wire sizes. The exchange request/response frames each start with

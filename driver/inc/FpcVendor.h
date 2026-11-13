@@ -34,17 +34,17 @@ Environment:
 // the biometric device type).
 //
 #define IOCTL_BFP_GET_SENSOR_INFO \
-    CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x8100, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x8100u, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_BFP_BEGIN_ENROLL \
-    CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x8101, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x8101u, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_BFP_UPDATE_ENROLL \
-    CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x8102, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x8102u, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_BFP_COMMIT_ENROLL \
-    CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x8103, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x8103u, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_BFP_DISCARD_ENROLL \
-    CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x8104, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x8104u, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define IOCTL_BFP_IDENTIFY \
-    CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x8105, METHOD_BUFFERED, FILE_ANY_ACCESS)
+    CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x8105u, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 #pragma pack(push, 1)
 
@@ -53,18 +53,18 @@ Environment:
 // reported by the trustlet.
 //
 typedef struct _BFP_SENSOR_INFO {
-    DWORD PayloadSize;
-    DWORD Width;
-    DWORD Height;
-    DWORD MaxEnrollments;
+    UINT32 PayloadSize;
+    UINT32 Width;
+    UINT32 Height;
+    UINT32 MaxEnrollments;
 } BFP_SENSOR_INFO, *PBFP_SENSOR_INFO;
 
 //
 // IOCTL_BFP_BEGIN_ENROLL - start an enrollment collection.
 //
 typedef struct _BFP_BEGIN_ENROLL {
-    DWORD PayloadSize;
-    DWORD SubFactor;
+    UINT32 PayloadSize;
+    UINT32 SubFactor;
 } BFP_BEGIN_ENROLL, *PBFP_BEGIN_ENROLL;
 
 //
@@ -72,10 +72,10 @@ typedef struct _BFP_BEGIN_ENROLL {
 // recent WBDI capture. Remaining counts the presses still needed.
 //
 typedef struct _BFP_ENROLL_STATUS {
-    DWORD PayloadSize;
-    DWORD Remaining;
-    DWORD TemplateId;
-    DWORD FingerId;
+    UINT32 PayloadSize;
+    UINT32 Remaining;
+    UINT32 TemplateId;
+    UINT32 FingerId;
 } BFP_ENROLL_STATUS, *PBFP_ENROLL_STATUS;
 
 //
@@ -83,9 +83,9 @@ typedef struct _BFP_ENROLL_STATUS {
 // returns the durable template identifier and the finger it stored.
 //
 typedef struct _BFP_ENROLL_COMMIT {
-    DWORD PayloadSize;
-    DWORD TemplateId;
-    DWORD FingerId;
+    UINT32 PayloadSize;
+    UINT32 TemplateId;
+    UINT32 FingerId;
 } BFP_ENROLL_COMMIT, *PBFP_ENROLL_COMMIT;
 
 //
@@ -93,10 +93,10 @@ typedef struct _BFP_ENROLL_COMMIT {
 // capture against the enrolled set.
 //
 typedef struct _BFP_IDENTIFY_RESULT {
-    DWORD PayloadSize;
-    DWORD Matched;      // 0 = no match
-    DWORD FingerId;
-    DWORD TemplateId;
+    UINT32 PayloadSize;
+    UINT32 Matched;      // 0 = no match
+    UINT32 FingerId;
+    UINT32 TemplateId;
 } BFP_IDENTIFY_RESULT, *PBFP_IDENTIFY_RESULT;
 
 //
@@ -105,8 +105,8 @@ typedef struct _BFP_IDENTIFY_RESULT {
 // the index vector element for content queries.
 //
 typedef struct _BFP_ENROLLMENT_RECORD {
-    DWORD TemplateId;
-    DWORD FingerId;
+    UINT32 TemplateId;
+    UINT32 FingerId;
 } BFP_ENROLLMENT_RECORD, *PBFP_ENROLLMENT_RECORD;
 
 #pragma pack(pop)
