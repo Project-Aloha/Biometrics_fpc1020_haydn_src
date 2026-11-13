@@ -1,11 +1,6 @@
 /*++
- 
-    THIS CODE AND INFORMATION IS PROVIDED "AS IS" WITHOUT WARRANTY OF
-    ANY KIND, EITHER EXPRESSED OR IMPLIED, INCLUDING BUT NOT LIMITED TO
-    THE IMPLIED WARRANTIES OF MERCHANTABILITY AND/OR FITNESS FOR A
-    PARTICULAR PURPOSE.
 
-    Copyright (c) Microsoft Corporation. All rights reserved
+    Copyright (c) 2026 WinFPC contributors.
 
 Module Name:
 
@@ -13,65 +8,164 @@ Module Name:
 
 Abstract:
 
-    This module contains the implementation of the Biometric
-    core driver callback object.
+    DriverEntry and device creation for the WinFPC WBDI driver.
 
 Environment:
 
-   Windows User-Mode Driver Framework (WUDF)
+    Windows User-Mode Driver Framework 2.x
 
 --*/
 
 #include "internal.h"
-#include "driver.tmh"
+#include "Device.h"
 
-HRESULT
-CBiometricDriver::OnDeviceAdd(
-    _In_ IWDFDriver *FxWdfDriver,
-    _In_ IWDFDeviceInitialize *FxDeviceInit
+//
+// Trustlet registration names. The Windows tree registration uses
+// fingerpr; the same vendor image set also carries fpccet, which the
+// Android HAL starts on this board. Try both so either registration
+// works.
+//
+
+extern const PCSTR FpcTrustletNames[];
+extern const ULONG FpcTrustletNameCount;
+
+extern "C"
+NTSTATUS
+DriverEntry(
+    _In_ PDRIVER_OBJECT DriverObject,
+    _In_ PUNICODE_STRING RegistryPath
     )
-/*++
- 
-  Routine Description:
-
-    The FX invokes this method when it wants to install our driver on a device
-    stack.  This method creates a device callback object, then calls the Fx
-    to create an Fx device object and associate the new callback object with
-    it.
-
-  Arguments:
-
-    FxWdfDriver - the Fx driver object.
-
-    FxDeviceInit - the initialization information for the device.
-
-  Return Value:
-
-    status
-
---*/
 {
-    HRESULT hr = S_OK;
-    CBiometricDevice *device = NULL;
+    NTSTATUS status;
+    WDF_DRIVER_CONFIG config;
 
-    //
-    // Create device callback object
-    //
+    WPP_INIT_TRACING(DriverObject, RegistryPath);
 
-    hr = CBiometricDevice::CreateInstanceAndInitialize(FxWdfDriver,
-                                                       FxDeviceInit,
-                                                       &device);
+    TraceEvents(TRACE_LEVEL_INFORMATION,
+                BIOMETRIC_TRACE_DRIVER,
+                "%!FUNC! entry");
 
-    //
-    // Call the device's construct method.  This 
-    // allows the device to create any queues or other structures that it
-    // needs now that the corresponding fx device object has been created.
-    //
+    WDF_DRIVER_CONFIG_INIT(&config, EvtDeviceAdd);
 
-    if (SUCCEEDED(hr))
-    {
-        hr = device->Configure();
+    status = WdfDriverCreate(DriverObject,
+                             RegistryPath,
+                             WDF_NO_OBJECT_ATTRIBUTES,
+                             &config,
+                             WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR,
+                    BIOMETRIC_TRACE_DRIVER,
+                    "%!FUNC! WdfDriverCreate failed %!STATUS!",
+                    status);
+        WPP_CLEANUP(DriverObject);
+        return status;
     }
 
-    return hr;
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+EvtDeviceAdd(
+    _In_ WDFDRIVER Driver,
+    _Inout_ PWDFDEVICE_INIT DeviceInit
+    )
+{
+    NTSTATUS status;
+    WDFDEVICE device;
+    WDF_PNPPOWER_EVENT_CALLBACKS pnpPowerCallbacks;
+    WDF_IO_QUEUE_CONFIG queueConfig;
+    WDF_OBJECT_ATTRIBUTES attributes;
+    WDFQUEUE queue;
+    PDEVICE_CONTEXT context;
+    UNREFERENCED_PARAMETER(Driver);
+
+    PAGED_CODE();
+
+    //
+    // WBDI devices are opened exclusively by the Windows Biometric
+    // service; exclusivity comes from the INF (HKR "Exclusive"=1) and
+    // the secure-open characteristic from HKR "DeviceCharacteristics".
+    // UMDF exposes neither as a device-init API.
+    //
+
+    WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered);
+
+    //
+    // PnP and power notifications: resource arrival drives ACPI
+    // validation, D0 transitions bracket the powered window in which
+    // the trustlet session lives.
+    //
+
+    WDF_PNPPOWER_EVENT_CALLBACKS_INIT(&pnpPowerCallbacks);
+    pnpPowerCallbacks.EvtDevicePrepareHardware = EvtDevicePrepareHardware;
+    pnpPowerCallbacks.EvtDeviceReleaseHardware = EvtDeviceReleaseHardware;
+    pnpPowerCallbacks.EvtDeviceD0Entry = EvtDeviceD0Entry;
+    pnpPowerCallbacks.EvtDeviceD0Exit = EvtDeviceD0Exit;
+    WdfDeviceInitSetPnpPowerEventCallbacks(DeviceInit, &pnpPowerCallbacks);
+
+    //
+    // Device context carries the trustlet session.
+    //
+
+    WDF_OBJECT_ATTRIBUTES_INIT_CONTEXT_TYPE(&attributes, DEVICE_CONTEXT);
+
+    status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR,
+                    BIOMETRIC_TRACE_DRIVER,
+                    "%!FUNC! WdfDeviceCreate failed %!STATUS!",
+                    status);
+        return status;
+    }
+
+    context = GetDeviceContext(device);
+    RtlZeroMemory(context, sizeof(DEVICE_CONTEXT));
+
+    //
+    // Expose the WBDI device interface the biometric service looks for.
+    //
+
+    status = WdfDeviceCreateDeviceInterface(device,
+                                            &GUID_DEVINTERFACE_BIOMETRIC_READER,
+                                            NULL);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR,
+                    BIOMETRIC_TRACE_DRIVER,
+                    "%!FUNC! interface create failed %!STATUS!",
+                    status);
+        return status;
+    }
+
+    //
+    // Default queue, parallel dispatch: WBDI keeps at most one capture
+    // in flight and WinBio serializes the remaining commands.
+    //
+
+    WDF_IO_QUEUE_CONFIG_INIT(&queueConfig, WdfIoQueueDispatchParallel);
+    queueConfig.EvtIoDeviceControl = EvtIoDeviceControl;
+
+    status = WdfIoQueueCreate(device,
+                              &queueConfig,
+                              WDF_NO_OBJECT_ATTRIBUTES,
+                              &queue);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR,
+                    BIOMETRIC_TRACE_DRIVER,
+                    "%!FUNC! queue create failed %!STATUS!",
+                    status);
+        return status;
+    }
+
+    status = WdfDeviceConfigureRequestDispatching(device,
+                                                  queue,
+                                                  WdfRequestTypeDeviceControl);
+    if (!NT_SUCCESS(status)) {
+        TraceEvents(TRACE_LEVEL_ERROR,
+                    BIOMETRIC_TRACE_DRIVER,
+                    "%!FUNC! request dispatching failed %!STATUS!",
+                    status);
+        return status;
+    }
+
+    return STATUS_SUCCESS;
 }

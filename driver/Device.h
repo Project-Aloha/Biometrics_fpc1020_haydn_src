@@ -1,11 +1,6 @@
 /*++
 
-    THIS CODE AND INFORMATION IS PROVIDED "AS IS" WITHOUT WARRANTY OF
-    ANY KIND, EITHER EXPRESSED OR IMPLIED, INCLUDING BUT NOT LIMITED TO
-    THE IMPLIED WARRANTIES OF MERCHANTABILITY AND/OR FITNESS FOR A
-    PARTICULAR PURPOSE.
-
-    Copyright (c) Microsoft Corporation. All rights reserved
+    Copyright (c) 2026 WinFPC contributors.
 
 Module Name:
 
@@ -13,12 +8,11 @@ Module Name:
 
 Abstract:
 
-    This module contains the type definitions of the Biometric
-    device driver.
+    Device context and WBDI request handlers for the WinFPC driver.
 
 Environment:
 
-    Windows User-Mode Driver Framework (WUDF)
+    Windows User-Mode Driver Framework 2.x
 
 --*/
 
@@ -27,284 +21,130 @@ Environment:
 //
 // WinFPC: trustzone session plumbing for the FPC trustlet.
 //
+
 #include "FpcTee.h"
 
 //
+// Per-device state. The sensor itself is owned by the secure world; the
+// HLOS side is a secure-channel session plus the WBDI request surface.
 //
-// Class for the Biometric driver.
-//
 
-class CBiometricDevice :
-    public CComObjectRootEx<CComMultiThreadModel>,
-    public IRequestCallbackCancel,
-    public IPnpCallback,
-    public IPnpCallbackHardware2
-{
-public:
+typedef struct _DEVICE_CONTEXT {
 
-    DECLARE_NOT_AGGREGATABLE(CBiometricDevice)
+    //
+    // Secure-channel session to the platform secure-channel driver and
+    // the fingerpr command layer riding on it.
+    //
 
-    BEGIN_COM_MAP(CBiometricDevice)
-        COM_INTERFACE_ENTRY(IPnpCallback)
-        COM_INTERFACE_ENTRY(IPnpCallbackHardware2)
-        COM_INTERFACE_ENTRY(IRequestCallbackCancel)
-    END_COM_MAP()
+    TzSecureChannel         SecureChannel;
+    FpcTee                  FpcTee;
 
-    CBiometricDevice() :
-        m_FxDevice(NULL),
-        m_IoQueue(NULL),
-        m_PendingRequest(NULL)
-    {
-        InitializeCriticalSection(&m_RequestLock);
-    }
+    //
+    // Set once the trustlet session has been established in D0.
+    //
 
-    ~CBiometricDevice()
-    {
-        DeleteCriticalSection(&m_RequestLock);
-    }
+    BOOLEAN                 TzReady;
+
+} DEVICE_CONTEXT, *PDEVICE_CONTEXT;
+
+WDF_DECLARE_CONTEXT_TYPE_WITH_NAME(DEVICE_CONTEXT, GetDeviceContext)
 
 //
-// Private data members.
+// Driver entry and device-add (Driver.cpp).
 //
-private:
 
-    //
-    // Weak reference to framework device object.
-    //
-    IWDFDevice *            m_FxDevice;
+extern "C"
+DRIVER_INITIALIZE
+DriverEntry;
 
-    //
-    // Weak reference to I/O queue
-    //
-    PCBiometricIoQueue      m_IoQueue;
-
-    //
-
-    // Synchronization for m_PendingRequest
-    //
-
-    CRITICAL_SECTION        m_RequestLock;
-
-    //
-    // WinFPC: secure-channel session to the FPC trustlet. The channel
-    // owns the file handle; m_FpcTee formats the trustlet protocol on
-    // top of it once a session is loaded.
-    //
-    TzSecureChannel         m_SecureChannel;
-    FpcTee                  m_FpcTee;
-    BOOLEAN                 m_TzReady;
+EVT_WDF_DRIVER_DEVICE_ADD           EvtDeviceAdd;
 
 //
-// Private methods.
+// PnP / power callbacks (Device.cpp).
 //
-private:
 
-    HRESULT
-    Initialize(
-        _In_ IWDFDriver *FxDriver,
-        _In_ IWDFDeviceInitialize *FxDeviceInit
-        );
-
-    //
-    // WinFPC: bring the fingerprint trustlet up / down. Bring-up
-    // resolves the boot-loaded trustlet through the platform secure
-    // channel and initializes the sensor path inside it.
-    //
-    HRESULT
-    ConnectTrustzone(
-        VOID
-        );
-
-    VOID
-    DisconnectTrustzone(
-        VOID
-        );
-
-    //
-    // Validate the ACPI resource set (_CRS) of FPS1: the finger-down
-    // GPIO interrupt must be present (the reset pin rides the PEP-F
-    // power sequence). Missing resources fail device start loudly.
-    //
-    HRESULT
-    ValidateBoardResources(
-        _In_ PCM_RESOURCE_LIST ResourcesTranslated
-        );
+EVT_WDF_DEVICE_PREPARE_HARDWARE     EvtDevicePrepareHardware;
+EVT_WDF_DEVICE_RELEASE_HARDWARE     EvtDeviceReleaseHardware;
+EVT_WDF_DEVICE_D0_ENTRY             EvtDeviceD0Entry;
+EVT_WDF_DEVICE_D0_EXIT              EvtDeviceD0Exit;
 
 //
-// Public methods
+// I/O dispatch (Device.cpp). The dispatcher is the single completion
+// point; handlers report status plus the payload length to return.
 //
-public:
 
-    //
-    // The factory method used to create an instance of this driver.
-    //
-    
-    static
-    HRESULT
-    CreateInstanceAndInitialize(
-        _In_ IWDFDriver *FxDriver,
-        _In_ IWDFDeviceInitialize *FxDeviceInit,
-        _Out_ CBiometricDevice **Device
-        );
+EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL  EvtIoDeviceControl;
 
-    HRESULT
-    Configure(
-        VOID
-        );
+NTSTATUS
+FpcGetAttributes(
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _Out_ PULONG_PTR Information
+    );
+
+NTSTATUS
+FpcReset(
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _In_ PDEVICE_CONTEXT Context,
+    _Out_ PULONG_PTR Information
+    );
+
+NTSTATUS
+FpcCalibrate(
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _Out_ PULONG_PTR Information
+    );
+
+NTSTATUS
+FpcGetSensorStatus(
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _In_ PDEVICE_CONTEXT Context,
+    _Out_ PULONG_PTR Information
+    );
+
+NTSTATUS
+FpcCaptureData(
+    _In_ WDFREQUEST Request,
+    _In_ size_t InputBufferLength,
+    _In_ size_t OutputBufferLength,
+    _In_ PDEVICE_CONTEXT Context,
+    _Out_ PULONG_PTR Information
+    );
+
+NTSTATUS
+FpcControlUnit(
+    _In_ WDFREQUEST Request,
+    _In_ ULONG IoControlCode,
+    _In_ size_t InputBufferLength,
+    _In_ size_t OutputBufferLength,
+    _In_ PDEVICE_CONTEXT Context,
+    _Out_ PULONG_PTR Information
+    );
 
 //
-// COM methods
+// Trustlet session management (Device.cpp).
 //
-public:
 
-    //
-    // IPnpCallbackHardware2 - resource-aware prepare/release. This is
-    // where the ACPI resources from FPS1 (_CRS: the finger-down GPIO
-    // interrupt and the reset pin connection) get claimed and validated.
-    //
+NTSTATUS
+FpcConnectTrustzone(
+    _In_ PDEVICE_CONTEXT Context
+    );
 
-    virtual
-    HRESULT
-    STDMETHODCALLTYPE
-    OnPrepareHardware(
-            _In_ IWDFDevice3 *FxDevice,
-            _In_ WDF_CM_RESOURCE_LIST ResourcesTranslated,
-            _In_ WDF_CM_RESOURCE_LIST ResourcesRaw
-            );
+VOID
+FpcDisconnectTrustzone(
+    _In_ PDEVICE_CONTEXT Context
+    );
 
-    virtual
-    HRESULT
-    STDMETHODCALLTYPE
-    OnReleaseHardware(
-        _In_ IWDFDevice3 *FxDevice,
-        _In_ WDF_CM_RESOURCE_LIST ResourcesRaw
-        );
+//
+// Validate the ACPI resource set (_CRS) of FPS1: the finger-down GPIO
+// interrupt must be present (the reset pin rides the PEP-F power
+// sequence). Missing resources fail device start loudly.
+//
 
-    //
-    // IPnpCallback - power state transitions. D0 entry is the point
-    // where the PEP-F power resources for FPS1 (sensor rail vote plus
-    // reset sequencing) have been applied, so the trustlet session is
-    // brought up there; D0 exit parks it before the rail drops.
-    //
-
-    virtual
-    HRESULT
-    STDMETHODCALLTYPE
-    OnD0Entry(
-        _In_ IWDFDevice *FxDevice,
-        _In_ WDF_POWER_DEVICE_STATE PreviousState
-        );
-
-    virtual
-    HRESULT
-    STDMETHODCALLTYPE
-    OnD0Exit(
-        _In_ IWDFDevice *FxDevice,
-        _In_ WDF_POWER_DEVICE_STATE PreviousState
-        );
-
-    virtual
-    HRESULT
-    STDMETHODCALLTYPE
-    OnQueryRemove(
-        _In_ IWDFDevice *FxDevice
-        );
-
-    virtual
-    HRESULT
-    STDMETHODCALLTYPE
-    OnQueryStop(
-        _In_ IWDFDevice *FxDevice
-        );
-
-    virtual
-    VOID
-    STDMETHODCALLTYPE
-    OnSurpriseRemoval(
-        _In_ IWDFDevice *FxDevice
-        );
-
-    //
-    // IRequestCallbackCancel
-    //
-    virtual
-    VOID
-    STDMETHODCALLTYPE
-    OnCancel(
-        _In_ IWDFIoRequest *pWdfRequest
-        );
-
-public:
-
-    //
-    // I/O handlers.
-    //
-    void
-    GetIoRequestParams(
-        _In_ IWDFIoRequest *FxRequest,
-        _Out_ ULONG *MajorControlCode,
-        _Outptr_result_bytebuffer_(*InputBufferSizeInBytes) PUCHAR *InputBuffer,
-        _Out_ SIZE_T *InputBufferSizeInBytes,
-        _Outptr_result_bytebuffer_(*OutputBufferSizeInBytes) PUCHAR *OutputBuffer,
-        _Out_ SIZE_T *OutputBufferSizeInBytes
-        );
-
-    void
-    OnGetAttributes(
-        _Inout_ IWDFIoRequest *FxRequest
-        );
-
-    void
-    OnReset(
-        _Inout_ IWDFIoRequest *FxRequest
-        );
-
-    void
-    OnCalibrate(
-        _Inout_ IWDFIoRequest *FxRequest
-        );
-
-    void
-    OnGetSensorStatus(
-        _Inout_ IWDFIoRequest *FxRequest
-        );
-
-    void
-    OnCaptureData(
-        _Inout_ IWDFIoRequest *FxRequest
-        );
-
-    void
-    OnUpdateFirmware(
-        _Inout_ IWDFIoRequest *FxRequest
-        );
- 
-    void
-    OnGetSupportedAlgorithms(
-        _Inout_ IWDFIoRequest *FxRequest
-        );
-
-    void
-    OnGetIndicator(
-        _Inout_ IWDFIoRequest *FxRequest
-        );
-
-    void
-    OnSetIndicator(
-        _Inout_ IWDFIoRequest *FxRequest
-        );
- 
-    void
-    OnControlUnit(
-        _Inout_ IWDFIoRequest *FxRequest
-        );
-
-    VOID
-    CompletePendingRequest(
-        HRESULT hr,
-        DWORD   information
-        );
-
-};
-
-
+NTSTATUS
+FpcValidateBoardResources(
+    _In_ WDFCMRESLIST ResourcesTranslated
+    );

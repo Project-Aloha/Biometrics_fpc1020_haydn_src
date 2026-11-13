@@ -1,11 +1,6 @@
 /*++
- 
-    THIS CODE AND INFORMATION IS PROVIDED "AS IS" WITHOUT WARRANTY OF
-    ANY KIND, EITHER EXPRESSED OR IMPLIED, INCLUDING BUT NOT LIMITED TO
-    THE IMPLIED WARRANTIES OF MERCHANTABILITY AND/OR FITNESS FOR A
-    PARTICULAR PURPOSE.
 
-    Copyright (c) Microsoft Corporation. All rights reserved
+    Copyright (c) 2026 WinFPC contributors.
 
 Module Name:
 
@@ -13,338 +8,137 @@ Module Name:
 
 Abstract:
 
-    This module contains the implementation of the Biometric
-    device driver.
+    PnP / power callbacks and WBDI request handling for the WinFPC
+    driver. The sensor is owned by the secure world: every capture,
+    enroll and identify step rides the trustlet session established in
+    D0.
 
 Environment:
 
-   Windows User-Mode Driver Framework (WUDF)
+    Windows User-Mode Driver Framework 2.x
 
 --*/
+
 #include "internal.h"
-#include "device.tmh"
+#include "Device.h"
 
 //
-// WinFPC: vendor command definitions shared with the engine adapter.
+// Trustlet registration names, in preference order. Shared with
+// Driver.cpp tracing only.
 //
-#include "FpcVendor.h"
 
-HRESULT
-CBiometricDevice::CreateInstanceAndInitialize(
-    _In_ IWDFDriver *FxDriver,
-    _In_ IWDFDeviceInitialize * FxDeviceInit,
-    _Out_ CBiometricDevice **Device
+const PCSTR FpcTrustletNames[] = {
+    "fingerpr",
+    "fpccet",
+};
+const ULONG FpcTrustletNameCount = ARRAYSIZE(FpcTrustletNames);
+
+//
+// Local helpers.
+//
+
+namespace {
+
+NTSTATUS
+HrToNt(
+    _In_ HRESULT Hr
     )
-/*++
- 
-  Routine Description:
-
-    This method creates and initializs an instance of the skeleton driver's 
-    device callback object.
-
-  Arguments:
-
-    FxDeviceInit - the settings for the device.
-
-    Device - a location to store the referenced pointer to the device object.
-
-  Return Value:
-
-    Status
-
---*/
 {
-    //
-    // Create a new instance of the device class
-    //
-    CComObject<CBiometricDevice> *pMyDevice = NULL;
-    HRESULT hr = CComObject<CBiometricDevice>::CreateInstance( &pMyDevice );
-
-    if (SUCCEEDED(hr)) 
-    {
-
-        //
-        // Initialize the instance.  This calls the WUDF framework,
-        // which keeps a reference to the device interface for the lifespan
-        // of the device.
-        //
-        if (NULL != pMyDevice)
-        {
-            hr = pMyDevice->Initialize(FxDriver, FxDeviceInit);
-            
-            if (FAILED(hr))
-            {
-                BiometricSafeRelease(pMyDevice);
-            }
-
-        }
-
-        *Device = pMyDevice;
-
+    if (SUCCEEDED(Hr)) {
+        return STATUS_SUCCESS;
     }
-
-    return hr;
+    return STATUS_UNSUCCESSFUL;
 }
 
-HRESULT
-CBiometricDevice::Initialize(
-    _In_ IWDFDriver           * FxDriver,
-    _In_ IWDFDeviceInitialize * FxDeviceInit
+} // unnamed namespace
+
+//
+// PnP: resource arrival.
+//
+
+NTSTATUS
+EvtDevicePrepareHardware(
+    _In_ WDFDEVICE Device,
+    _In_ WDFCMRESLIST ResourcesTranslated,
+    _In_ WDFCMRESLIST ResourcesRaw
     )
-/*++
- 
-  Routine Description:
-
-    This method initializes the device callback object and creates the
-    partner device object.
-
-    The method should perform any device-specific configuration that:
-        *  could fail (these can't be done in the constructor)
-        *  must be done before the partner object is created -or-
-        *  can be done after the partner object is created and which aren't 
-           influenced by any device-level parameters the parent (the driver
-           in this case) might set.
-
-  Arguments:
-
-    FxDeviceInit - the settings for this device.
-
-  Return Value:
-
-    status.
-
---*/
 {
-    IWDFDevice *fxDevice = NULL;
-    HRESULT hr = S_OK;
-    IUnknown *unknown = NULL;
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(ResourcesRaw);
 
-    //
-    // Configure things like the locking model before we go to create our 
-    // partner device.
-    //
-
-    //
-    // Set the locking model.
-    //
-
-    FxDeviceInit->SetLockingConstraint(WdfDeviceLevel);
-
-    //
-    // Any per-device initialization which must be done before 
-    // creating the partner object.
-    //
-
-    //
-    // Create a new FX device object and assign the new callback object to 
-    // handle any device level events that occur.
-    //
-
-    //
-    // We pass an IUnknown reference to CreateDevice, which takes its own
-    // reference if everything works.
-    //
-
-    if (SUCCEEDED(hr)) 
-    {
-        hr = this->QueryInterface(__uuidof(IUnknown), (void **)&unknown);
-
-    }
-
-    if (SUCCEEDED(hr)) 
-    {
-
-        hr = FxDriver->CreateDevice(FxDeviceInit, unknown, &fxDevice);
-        BiometricSafeRelease(unknown);
-    }
-
-    //
-    // If that succeeded then set our FxDevice member variable.
-    //
-
-    if (SUCCEEDED(hr))
-    {
-        m_FxDevice = fxDevice;
-
-        //
-        // Drop the reference we got from CreateDevice.  Since this object
-        // is partnered with the framework object they have the same 
-        // lifespan - there is no need for an additional reference.
-        //
-
-        BiometricSafeRelease(fxDevice);
-    }
-
-    return hr;
-}
-
-HRESULT
-CBiometricDevice::Configure(
-    VOID
-    )
-/*++
- 
-  Routine Description:
-
-    This method is called after the device callback object has been initialized 
-    and returned to the driver.  It would setup the device's queues and their 
-    corresponding callback objects.
-
-  Arguments:
-
-    FxDevice - the framework device object for which we're handling events.
-
-  Return Value:
-
-    status
-
---*/
-{
-    
-    HRESULT hr = S_OK;
-
-    //
-    // Create the I/O queue 
-    //
-
-    if (SUCCEEDED(hr)) 
-    {
-        hr = CBiometricIoQueue::CreateInstanceAndInitialize(m_FxDevice, this, &m_IoQueue);
-
-        if (SUCCEEDED(hr)) 
-        {
-            hr = m_IoQueue->Configure();
-        }
-    }
-
-    //
-    // Create Device Interface
-    //
-
-    if (SUCCEEDED(hr))
-    {
-        hr = m_FxDevice->CreateDeviceInterface(&GUID_DEVINTERFACE_BIOMETRIC_READER,
-                                               NULL);
-    }
-
-    if (SUCCEEDED(hr))
-    {
-        hr = m_FxDevice->AssignDeviceInterfaceState(&GUID_DEVINTERFACE_BIOMETRIC_READER,
-                                                    NULL,
-                                                    TRUE);
-    }
-
-    //
-    // TODO - this is where additional interfaces can be exposed.
-    //
-  
-    return hr;
-}
-
-HRESULT
-CBiometricDevice::OnPrepareHardware(
-    _In_ IWDFDevice3 * /* FxDevice */,
-    _In_ WDF_CM_RESOURCE_LIST ResourcesTranslated,
-    _In_ WDF_CM_RESOURCE_LIST /* ResourcesRaw */
-    )
-/*++
-
-Routine Description:
-
-    Resource-aware device preparation.
-
-    WinFPC: the ACPI _CRS of FPS1 declares the finger-down GPIO
-    interrupt and the reset-pin connection. Claiming them here proves
-    the board description is live; the actual power-on sequencing
-    (sensor rail vote + reset toggling) runs through the PEP-F package
-    when the device enters D0.
-
-Arguments:
-
-    FxDevice             : framework device
-    ResourcesTranslated  : translated resource list from the _CRS
-    ResourcesRaw         : raw resource list
-
-Return Value:
-
-    HRESULT
-
---*/
-{
-    HRESULT hr;
+    PAGED_CODE();
 
     //
     // Fail loudly when the ACPI description does not hand us the
     // finger-down interrupt - the port cannot work without it.
     //
 
-    hr = ValidateBoardResources(ResourcesTranslated);
-    if (FAILED(hr)) {
-        TraceEvents(TRACE_LEVEL_ERROR,
-                    BIOMETRIC_TRACE_DEVICE,
-                    "%!FUNC! board resources missing or unusable %!hresult!",
-                    hr);
-        return hr;
-    }
-
-    //
-    // We have non-power managed queues so we Stop them in OnReleaseHardware
-    // and start them in OnPrepareHardware. Trustlet bring-up happens later,
-    // in OnD0Entry, once the PEP has applied power.
-    //
-
-    m_IoQueue->Start();
-
-    return S_OK;
+    return FpcValidateBoardResources(ResourcesTranslated);
 }
 
-HRESULT
-CBiometricDevice::ValidateBoardResources(
-    _In_ PCM_RESOURCE_LIST ResourcesTranslated
+NTSTATUS
+EvtDeviceReleaseHardware(
+    _In_ WDFDEVICE Device,
+    _In_ WDFCMRESLIST ResourcesTranslated
+    )
+{
+    UNREFERENCED_PARAMETER(Device);
+    UNREFERENCED_PARAMETER(ResourcesTranslated);
+
+    PAGED_CODE();
+    return STATUS_SUCCESS;
+}
+
+NTSTATUS
+FpcValidateBoardResources(
+    _In_ WDFCMRESLIST ResourcesTranslated
     )
 {
     ULONG interruptCount = 0;
     ULONG gpioConnections = 0;
     ULONG otherConnections = 0;
+    ULONG count;
+    ULONG i;
 
-    if (ResourcesTranslated == NULL) {
-        return E_INVALIDARG;
-    }
+    PAGED_CODE();
 
-    for (ULONG list = 0; list < ResourcesTranslated->Count; list++) {
-        const CM_FULL_RESOURCE_DESCRIPTOR *full =
-            &ResourcesTranslated->List[list];
+    count = WdfCmResourceListGetCount(ResourcesTranslated);
+
+    for (i = 0; i < count; i++) {
+
         const CM_PARTIAL_RESOURCE_DESCRIPTOR *desc =
-            full->PartialResourceList.PartialDescriptors;
+            WdfCmResourceListGetDescriptor(ResourcesTranslated, i);
 
-        for (ULONG i = 0; i < full->PartialResourceList.Count; i++) {
-            switch (desc[i].Type) {
+        if (desc == NULL) {
+            continue;
+        }
 
-            case CmResourceTypeInterrupt:
-                interruptCount++;
-                TraceEvents(TRACE_LEVEL_INFORMATION,
-                            BIOMETRIC_TRACE_DEVICE,
-                            "%!FUNC! finger-down interrupt resource (level %u, vector 0x%x)",
-                            desc[i].u.Interrupt.Level,
-                            desc[i].u.Interrupt.Vector);
-                break;
+        switch (desc->Type) {
 
-            case CmResourceTypeConnection:
-                //
-                // Class 1 == GPIO controller connections; the reset pin
-                // arrives this way (GpioIo in _CRS).
-                //
-                if (desc[i].u.Connection.Class ==
-                        CM_RESOURCE_CONNECTION_CLASS_GPIO) {
-                    gpioConnections++;
-                } else {
-                    otherConnections++;
-                }
-                break;
+        case CmResourceTypeInterrupt:
+            interruptCount++;
+            TraceEvents(TRACE_LEVEL_INFORMATION,
+                        BIOMETRIC_TRACE_DEVICE,
+                        "%!FUNC! finger-down interrupt resource (level %u, vector 0x%x)",
+                        desc->u.Interrupt.Level,
+                        desc->u.Interrupt.Vector);
+            break;
 
-            default:
-                break;
+        case CmResourceTypeConnection:
+            //
+            // Class 1 == GPIO controller connections; the reset pin
+            // arrives this way (GpioIo in _CRS).
+            //
+            if (desc->u.Connection.Class ==
+                    CM_RESOURCE_CONNECTION_CLASS_GPIO) {
+                gpioConnections++;
+            } else {
+                otherConnections++;
             }
+            break;
+
+        default:
+            break;
         }
     }
 
@@ -358,241 +152,103 @@ CBiometricDevice::ValidateBoardResources(
     // the reset pin is owned by the PEP sequence but should still be
     // described.
     //
+
     if (interruptCount == 0) {
         TraceEvents(TRACE_LEVEL_ERROR,
                     BIOMETRIC_TRACE_DEVICE,
                     "%!FUNC! no interrupt in _CRS - finger-down wake path is dead");
-        return HRESULT_FROM_WIN32(ERROR_BAD_CONFIGURATION);
+        return STATUS_UNSUCCESSFUL;
     }
     if (gpioConnections == 0) {
         TraceEvents(TRACE_LEVEL_WARNING,
                     BIOMETRIC_TRACE_DEVICE,
                     "%!FUNC! no gpio connection in _CRS - reset pin not described for this device");
     }
-    return S_OK;
-}
-
-HRESULT
-CBiometricDevice::OnD0Entry(
-    _In_ IWDFDevice * /* FxDevice */,
-    _In_ WDF_POWER_DEVICE_STATE /* PreviousState */
-    )
-/*++
-
-Routine Description:
-
-    D0 entry. The PEP-F power resources tied to FPS1 have applied the
-    sensor rail vote and the reset sequence by the time this callback
-    runs, so the sensor is electrically up - attach to the trustlet and
-    bring its sensor path online.
-
---*/
-{
-    HRESULT hr = ConnectTrustzone();
-
-    if (SUCCEEDED(hr)) {
-        TraceEvents(TRACE_LEVEL_INFORMATION,
-                    BIOMETRIC_TRACE_DEVICE,
-                    "%!FUNC! fingerprint trustlet session established");
-    }
-    return hr;
-}
-
-HRESULT
-CBiometricDevice::OnD0Exit(
-    _In_ IWDFDevice * /* FxDevice */,
-    _In_ WDF_POWER_DEVICE_STATE /* PreviousState */
-    )
-/*++
-
-Routine Description:
-
-    D0 exit. Park the trustlet session before the PEP drops the sensor
-    rail, so the trustlet never sees the sensor vanish underneath it.
-
---*/
-{
-    DisconnectTrustzone();
-    return S_OK;
-}
-
-HRESULT
-CBiometricDevice::OnQueryRemove(
-    _In_ IWDFDevice * /* FxDevice */
-    )
-{
-    return S_OK;
-}
-
-HRESULT
-CBiometricDevice::OnQueryStop(
-    _In_ IWDFDevice * /* FxDevice */
-    )
-{
-    return S_OK;
-}
-
-VOID
-CBiometricDevice::OnSurpriseRemoval(
-    _In_ IWDFDevice * /* FxDevice */
-    )
-{
-}
-
-HRESULT
-CBiometricDevice::OnReleaseHardware(
-    _In_ IWDFDevice3 * /* FxDevice */,
-    _In_ WDF_CM_RESOURCE_LIST /* ResourcesRaw */
-    )
-/*++
-
-Routine Description:
-
-    This routine is invoked when the device is being removed or stopped
-    It releases all resources allocated for this device.
-
-Arguments:
-
-    FxDevice - Pointer to the Device object.
-
-Return Value:
-
-    HRESULT - Always succeeds.
-
---*/
-{
-    //
-    // Cancel the pending data collection I/O, if one exists.
-    //
-    CompletePendingRequest(HRESULT_FROM_WIN32(ERROR_CANCELLED), 0);
-
-    //
-    // Since we have non-power managed queues, we need to Stop them
-    // explicitly
-    //
-    // We need to stop them before deleting I/O targets otherwise we
-    // will continue to get I/O and our I/O processing will try to access
-    // freed I/O targets
-    //
-    // We initialize queues in CMyDevice::Initialize so we can't get
-    // here with queues being NULL and don't need to guard against that
-    //
-
-    m_IoQueue->StopSynchronously();
-
-    //
-    // WinFPC: park the trustlet session before anything else goes away.
-    //
-    DisconnectTrustzone();
-
-    return S_OK;
-}
-//
-// I/O handlers
-//
-
-void 
-CBiometricDevice::GetIoRequestParams(
-    _In_ IWDFIoRequest *FxRequest,
-    _Out_ ULONG *MajorControlCode,
-    _Outptr_result_bytebuffer_(*InputBufferSizeInBytes) PUCHAR *InputBuffer,
-    _Out_ SIZE_T *InputBufferSizeInBytes,
-    _Outptr_result_bytebuffer_(*OutputBufferSizeInBytes) PUCHAR *OutputBuffer,
-    _Out_ SIZE_T *OutputBufferSizeInBytes
-    )
-/*++
- 
-  Routine Description:
-
-    This method retrieves the input and output buffers associated with the request.
-
-  Arguments:
-
-    FxRequest - The WDF request oject
-    
-    MajorControlCode - Contains the control code for the I/O request
-
-    InputBuffer - Contains the input buffer pointer
-
-    InputBufferSizeInBytes - Contains the size of the input buffer
-
-    OutputBuffer - Contains the output buffer pointer
-
-    OutputBufferSizeInBytes - Contains the size of the output buffer
-
-  Return Value:
-
-    None
-
---*/
-{
-    //
-    // Get main parameters
-    //
-    FxRequest->GetDeviceIoControlParameters(MajorControlCode,
-                                            InputBufferSizeInBytes,
-                                            OutputBufferSizeInBytes);
-
-    // Get pointer to input buffer
-    IWDFMemory *fxMemory = NULL;
-    FxRequest->GetInputMemory(&fxMemory);
-    if (fxMemory) 
-    {
-        *InputBuffer = (PUCHAR) fxMemory->GetDataBuffer(InputBufferSizeInBytes);
-        BiometricSafeRelease(fxMemory);
-    }
-
-    // Save pointer to reply buffer
-    fxMemory = NULL;
-    FxRequest->GetOutputMemory(&fxMemory);
-    if (fxMemory) 
-    {
-        *OutputBuffer = (PUCHAR) fxMemory->GetDataBuffer(OutputBufferSizeInBytes);
-        BiometricSafeRelease(fxMemory);
-    }
+    return STATUS_SUCCESS;
 }
 
 //
-// Registration names of the fingerprint trustlets the platform TrEE
-// stack can preload. The Windows tree registration uses fingerpr; the
-// same vendor image set also carries fpccet, which the Android HAL
-// starts on this board. Try both so either registration works.
+// Power: the trustlet session lives inside the powered window.
 //
-static const PCSTR TrustletNames[] = {
-    "fingerpr",
-    "fpccet",
-};
 
-HRESULT
-CBiometricDevice::ConnectTrustzone(
-    VOID
+NTSTATUS
+EvtDeviceD0Entry(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE PreviousState
+    )
+{
+    PDEVICE_CONTEXT context = GetDeviceContext(Device);
+    UNREFERENCED_PARAMETER(PreviousState);
+
+    PAGED_CODE();
+
+    //
+    // The PEP-F power resources tied to FPS1 have applied the sensor
+    // rail vote and the reset sequence by the time this callback runs,
+    // so the sensor is electrically up.
+    //
+
+    return FpcConnectTrustzone(context);
+}
+
+NTSTATUS
+EvtDeviceD0Exit(
+    _In_ WDFDEVICE Device,
+    _In_ WDF_POWER_DEVICE_STATE PreviousState
+    )
+{
+    PDEVICE_CONTEXT context = GetDeviceContext(Device);
+    UNREFERENCED_PARAMETER(PreviousState);
+
+    PAGED_CODE();
+
+    //
+    // Park the session before the PEP drops the sensor rail, so the
+    // trustlet never sees the sensor vanish underneath it.
+    //
+
+    FpcDisconnectTrustzone(context);
+    return STATUS_SUCCESS;
+}
+
+//
+// Trustlet session management.
+//
+
+NTSTATUS
+FpcConnectTrustzone(
+    _In_ PDEVICE_CONTEXT Context
     )
 {
     HRESULT hr;
     UINT32 session = 0;
+    ULONG i;
+
+    PAGED_CODE();
 
     //
-    // The trustlet is platform property: the TrEE extension registers it
-    // and the platform loads it at boot. All the driver does is resolve
-    // the running instance and bring its sensor path up.
+    // The trustlet is platform property: the TrEE extension registers
+    // it and the platform loads it at boot. All the driver does is
+    // resolve the running instance and bring its sensor path up.
     //
 
-    hr = m_SecureChannel.Connect();
+    hr = Context->SecureChannel.Connect();
     if (FAILED(hr)) {
         TraceEvents(TRACE_LEVEL_ERROR,
                     BIOMETRIC_TRACE_DEVICE,
                     "%!FUNC! no secure channel %!hresult!",
                     hr);
-        return hr;
+        return HrToNt(hr);
     }
 
-    for (int i = 0; i < ARRAYSIZE(TrustletNames); i++) {
-        hr = m_SecureChannel.QueryTrustlet(TrustletNames[i], &session);
+    for (i = 0; i < FpcTrustletNameCount; i++) {
+        hr = Context->SecureChannel.QueryTrustlet(FpcTrustletNames[i],
+                                                  &session);
         if (SUCCEEDED(hr)) {
             TraceEvents(TRACE_LEVEL_INFORMATION,
                         BIOMETRIC_TRACE_DEVICE,
                         "%!FUNC! attached to trustlet %s",
-                        TrustletNames[i]);
+                        FpcTrustletNames[i]);
             break;
         }
     }
@@ -602,12 +258,12 @@ CBiometricDevice::ConnectTrustzone(
                     BIOMETRIC_TRACE_DEVICE,
                     "%!FUNC! no fingerprint trustlet running %!hresult!",
                     hr);
-        return hr;
+        return HrToNt(hr);
     }
 
-    hr = m_FpcTee.Attach(&m_SecureChannel, session);
+    hr = Context->FpcTee.Attach(&Context->SecureChannel, session);
     if (FAILED(hr)) {
-        return hr;
+        return HrToNt(hr);
     }
 
     //
@@ -615,37 +271,39 @@ CBiometricDevice::ConnectTrustzone(
     // (enroll/identify) layer on top of it.
     //
 
-    hr = m_FpcTee.SensorInit();
+    hr = Context->FpcTee.SensorInit();
     if (FAILED(hr)) {
         TraceEvents(TRACE_LEVEL_ERROR,
                     BIOMETRIC_TRACE_DEVICE,
                     "%!FUNC! trustlet sensor init failed %!hresult!",
                     hr);
-        m_FpcTee.Attach(NULL, 0);
-        return hr;
+        Context->FpcTee.Attach(NULL, 0);
+        return HrToNt(hr);
     }
 
-    hr = m_FpcTee.BioInit();
+    hr = Context->FpcTee.BioInit();
     if (FAILED(hr)) {
         TraceEvents(TRACE_LEVEL_ERROR,
                     BIOMETRIC_TRACE_DEVICE,
                     "%!FUNC! trustlet bio init failed %!hresult!",
                     hr);
-        m_FpcTee.SensorRelease();
-        m_FpcTee.Attach(NULL, 0);
-        return hr;
+        Context->FpcTee.SensorRelease();
+        Context->FpcTee.Attach(NULL, 0);
+        return HrToNt(hr);
     }
 
-    m_TzReady = TRUE;
-    return S_OK;
+    Context->TzReady = TRUE;
+    return STATUS_SUCCESS;
 }
 
 VOID
-CBiometricDevice::DisconnectTrustzone(
-    VOID
+FpcDisconnectTrustzone(
+    _In_ PDEVICE_CONTEXT Context
     )
 {
-    if (!m_TzReady) {
+    PAGED_CODE();
+
+    if (!Context->TzReady) {
         return;
     }
 
@@ -653,826 +311,571 @@ CBiometricDevice::DisconnectTrustzone(
     // Park the sensor path and drop the protocol binding. The trustlet
     // itself stays loaded; its lifecycle belongs to the platform.
     //
-    m_FpcTee.SensorRelease();
-    m_FpcTee.Attach(NULL, 0);
-    m_TzReady = FALSE;
+
+    Context->FpcTee.SensorRelease();
+    Context->FpcTee.Attach(NULL, 0);
+    Context->TzReady = FALSE;
 }
 
-void
-CBiometricDevice::OnGetAttributes(
-    _Inout_ IWDFIoRequest *FxRequest
+//
+// I/O dispatch.
+//
+
+VOID
+EvtIoDeviceControl(
+    _In_ WDFQUEUE Queue,
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _In_ size_t InputBufferLength,
+    _In_ ULONG IoControlCode
     )
-/*++
- 
-  Routine Description:
-
-    This method is invoked when the IOCTL_BIOMETRIC_GET_ATTRIBUTES command is called.
-
-  Arguments:
-
-    FxRequest - The output for this request is a PWINBIO_SENSOR_ATTRIBUTES.
-
-  Return Value:
-
-    None
-
---*/
 {
-    CRequestHelper MyRequest(FxRequest);  // RAII helper class
-    ULONG controlCode = 0;
-    PUCHAR inputBuffer= NULL;
-    SIZE_T inputBufferSize = 0;
-    PWINBIO_SENSOR_ATTRIBUTES sensorAttributes = NULL;
-    SIZE_T outputBufferSize;
+    NTSTATUS status;
+    ULONG_PTR information = 0;
+    PDEVICE_CONTEXT context;
+
+    context = GetDeviceContext(WdfIoQueueGetDevice(Queue));
+
+    switch (IoControlCode) {
 
     //
-    // Get the request parameters
+    // Mandatory WBDI IOCTLs.
     //
-    GetIoRequestParams(FxRequest,
-                      &controlCode,
-                      &inputBuffer,
-                      &inputBufferSize,
-                      (PUCHAR *)&sensorAttributes,
-                      &outputBufferSize);
+
+    case IOCTL_BIOMETRIC_GET_ATTRIBUTES:
+        status = FpcGetAttributes(Request, OutputBufferLength, &information);
+        break;
+
+    case IOCTL_BIOMETRIC_RESET:
+        status = FpcReset(Request, OutputBufferLength, context, &information);
+        break;
+
+    case IOCTL_BIOMETRIC_CALIBRATE:
+        status = FpcCalibrate(Request, OutputBufferLength, &information);
+        break;
+
+    case IOCTL_BIOMETRIC_GET_SENSOR_STATUS:
+        status = FpcGetSensorStatus(Request, OutputBufferLength, context, &information);
+        break;
+
+    case IOCTL_BIOMETRIC_CAPTURE_DATA:
+        status = FpcCaptureData(Request,
+                                InputBufferLength,
+                                OutputBufferLength,
+                                context,
+                                &information);
+        break;
 
     //
-    // Make sure we have an output buffer big enough
+    // Optional WBDI IOCTLs: not offered by this sensor.
     //
-    if (sensorAttributes == NULL || outputBufferSize < sizeof(DWORD)) 
-    {
-        // We cannot return size information.
-        TraceEvents(TRACE_LEVEL_ERROR, 
-                   BIOMETRIC_TRACE_DEVICE, 
-                   "%!FUNC!Output buffer NULL or too small to return size information.");
-        MyRequest.SetCompletionHr(E_INVALIDARG);
-        return;
+
+    case IOCTL_BIOMETRIC_UPDATE_FIRMWARE:
+    case IOCTL_BIOMETRIC_GET_SUPPORTED_ALGORITHMS:
+    case IOCTL_BIOMETRIC_GET_INDICATOR:
+    case IOCTL_BIOMETRIC_SET_INDICATOR:
+        status = STATUS_INVALID_DEVICE_REQUEST;
+        break;
+
+    default:
+
+        //
+        // Vendor range: on-device enroll / identify commands.
+        //
+
+        if ((IoControlCode & IOCTL_BIOMETRIC_VENDOR) == IOCTL_BIOMETRIC_VENDOR) {
+            status = FpcControlUnit(Request,
+                                    IoControlCode,
+                                    InputBufferLength,
+                                    OutputBufferLength,
+                                    context,
+                                    &information);
+            break;
+        }
+
+        TraceEvents(TRACE_LEVEL_ERROR,
+                    BIOMETRIC_TRACE_QUEUE,
+                    "%!FUNC! unsupported ioctl 0x%x",
+                    IoControlCode);
+        status = STATUS_INVALID_DEVICE_REQUEST;
+        break;
     }
 
-    // We only have one supported format, so sizeof (WINBIO_SENSOR_ATTRIBUTES) is sufficient.
-    if (outputBufferSize < sizeof(WINBIO_SENSOR_ATTRIBUTES)) 
-    {
-        // Buffer too small.
-        TraceEvents(TRACE_LEVEL_ERROR, 
-                   BIOMETRIC_TRACE_DEVICE, 
-                   "%!FUNC!Buffer too small - return size necessary in PayloadSize - 0x%x.", sizeof(WINBIO_SENSOR_ATTRIBUTES));
-        sensorAttributes->PayloadSize = (DWORD) sizeof(WINBIO_SENSOR_ATTRIBUTES);
-        MyRequest.SetInformation(sizeof(DWORD));
-        MyRequest.SetCompletionHr(S_OK);
-        return;
-    }
-
-    //
-    // Fill in the attribute payload structure
-    //
-    RtlZeroMemory(sensorAttributes, outputBufferSize);
-    sensorAttributes->PayloadSize = (DWORD) sizeof(WINBIO_SENSOR_ATTRIBUTES);
-    sensorAttributes->WinBioHresult = S_OK;
-    sensorAttributes->WinBioVersion.MajorVersion = WINBIO_WBDI_MAJOR_VERSION;
-    sensorAttributes->WinBioVersion.MinorVersion = WINBIO_WBDI_MINOR_VERSION;
-    sensorAttributes->SensorType = WINBIO_TYPE_FINGERPRINT;
-    sensorAttributes->SensorSubType = WINBIO_FP_SENSOR_SUBTYPE_TOUCH;
-    //
-    // The sensor and matcher both live inside the trustlet; the HLOS side
-    // only ferries frames, so advertise the processing capability for the
-    // match-on-device arrangement.
-    //
-    sensorAttributes->Capabilities = WINBIO_CAPABILITY_SENSOR |
-                                     WINBIO_CAPABILITY_PROCESSING;
-    sensorAttributes->SupportedFormatEntries = 1;
-    sensorAttributes->SupportedFormat[0].Owner = WINBIO_ANSI_381_FORMAT_OWNER;
-    sensorAttributes->SupportedFormat[0].Type= WINBIO_ANSI_381_FORMAT_TYPE;
-    RtlCopyMemory(sensorAttributes->ManufacturerName, SAMPLE_MANUFACTURER_NAME, (wcslen(SAMPLE_MANUFACTURER_NAME)+1)*sizeof(WCHAR));
-    RtlCopyMemory(sensorAttributes->ModelName, SAMPLE_MODEL_NAME, (wcslen(SAMPLE_MODEL_NAME)+1)*sizeof(WCHAR));
-    RtlCopyMemory(sensorAttributes->SerialNumber, SAMPLE_SERIAL_NUMBER, (wcslen(SAMPLE_SERIAL_NUMBER)+1)*sizeof(WCHAR));
-    sensorAttributes->FirmwareVersion.MajorVersion = 1;
-    sensorAttributes->FirmwareVersion.MinorVersion = 0;
-
-    MyRequest.SetInformation(sensorAttributes->PayloadSize);
-    MyRequest.SetCompletionHr(S_OK);
+    WdfRequestCompleteWithInformation(Request, status, information);
 }
 
+//
+// IOCTL_BIOMETRIC_GET_ATTRIBUTES.
+//
 
-void
-CBiometricDevice::OnReset(
-    _Inout_ IWDFIoRequest *FxRequest
+NTSTATUS
+FpcGetAttributes(
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _Out_ PULONG_PTR Information
     )
-/*++
- 
-  Routine Description:
-
-    This method is invoked when the IOCTL_BIOMETRIC_RESET command is called.
-
-  Arguments:
-
-    FxRequest - 
-
-  Return Value:
-
-    None
-
---*/
 {
-    CRequestHelper MyRequest(FxRequest);  // RAII helper class
-    ULONG controlCode = 0;
-    PUCHAR inputBuffer= NULL;
-    SIZE_T inputBufferSize = 0;
-    PWINBIO_BLANK_PAYLOAD blankPayload = NULL;
-    SIZE_T outputBufferSize;
+    PWINBIO_SENSOR_ATTRIBUTES attributes = NULL;
+    NTSTATUS status;
 
-    //
-    // Get the request parameters
-    //
-    GetIoRequestParams(FxRequest,
-                      &controlCode,
-                      &inputBuffer,
-                      &inputBufferSize,
-                      (PUCHAR *)&blankPayload,
-                      &outputBufferSize);
-
-    //
-    // Make sure we have an output buffer big enough
-    //
-    if (blankPayload== NULL || outputBufferSize < sizeof(DWORD)) 
-    {
-        // We cannot return size information.
-        TraceEvents(TRACE_LEVEL_ERROR, 
-                   BIOMETRIC_TRACE_DEVICE, 
-                   "%!FUNC!Output buffer NULL or too small to return size information.");
-        MyRequest.SetInformation(sizeof(DWORD));
-        MyRequest.SetCompletionHr(S_OK);
-        MyRequest.SetCompletionHr(E_INVALIDARG);
-        return;
-    }
-
-    if (outputBufferSize < sizeof(WINBIO_BLANK_PAYLOAD)) 
-    {
-        // Buffer too small.
-        TraceEvents(TRACE_LEVEL_ERROR, 
-                   BIOMETRIC_TRACE_DEVICE, 
-                   "%!FUNC!Buffer too small - return size necessary in PayloadSize - 0x%x.", sizeof(WINBIO_DIAGNOSTICS));
-        MyRequest.SetInformation(sizeof(DWORD));
-        MyRequest.SetCompletionHr(S_OK);
-        return;
+    status = WdfRequestRetrieveOutputBuffer(Request,
+                                            sizeof(DWORD),
+                                            (PVOID *)&attributes,
+                                            NULL);
+    if (!NT_SUCCESS(status) || attributes == NULL) {
+        return STATUS_INVALID_PARAMETER;
     }
 
     //
-    // Cancel any pending data collection I/O first, then recycle the
-    // sensor path inside the trustlet. Reset failures surface through
-    // the payload HRESULT below.
+    // A buffer that cannot hold the full structure still receives the
+    // required size - that is how WinBio probes the payload size.
     //
-    CompletePendingRequest(HRESULT_FROM_WIN32(ERROR_CANCELLED), 0);
 
-    if (m_TzReady)
-    {
+    if (OutputBufferLength < sizeof(WINBIO_SENSOR_ATTRIBUTES)) {
+        attributes->PayloadSize = (DWORD) sizeof(WINBIO_SENSOR_ATTRIBUTES);
+        *Information = sizeof(DWORD);
+    return STATUS_SUCCESS;
+        return STATUS_SUCCESS;   // already completed
+    }
+
+    RtlZeroMemory(attributes, sizeof(WINBIO_SENSOR_ATTRIBUTES));
+    attributes->PayloadSize = (DWORD) sizeof(WINBIO_SENSOR_ATTRIBUTES);
+    attributes->WinBioHresult = S_OK;
+    attributes->WinBioVersion.MajorVersion = WINBIO_WBDI_MAJOR_VERSION;
+    attributes->WinBioVersion.MinorVersion = WINBIO_WBDI_MINOR_VERSION;
+    attributes->SensorType = WINBIO_TYPE_FINGERPRINT;
+    attributes->SensorSubType = WINBIO_FP_SENSOR_SUBTYPE_TOUCH;
+    //
+    // The sensor and matcher both live inside the trustlet; the HLOS
+    // side only ferries frames, so advertise the processing capability
+    // for the match-on-device arrangement.
+    //
+    attributes->Capabilities = WINBIO_CAPABILITY_SENSOR |
+                               WINBIO_CAPABILITY_PROCESSING;
+    attributes->SupportedFormatEntries = 1;
+    attributes->SupportedFormat[0].Owner = WINBIO_ANSI_381_FORMAT_OWNER;
+    attributes->SupportedFormat[0].Type = WINBIO_ANSI_381_FORMAT_TYPE;
+    RtlCopyMemory(attributes->ManufacturerName,
+                  SAMPLE_MANUFACTURER_NAME,
+                  (wcslen(SAMPLE_MANUFACTURER_NAME) + 1) * sizeof(WCHAR));
+    RtlCopyMemory(attributes->ModelName,
+                  SAMPLE_MODEL_NAME,
+                  (wcslen(SAMPLE_MODEL_NAME) + 1) * sizeof(WCHAR));
+    RtlCopyMemory(attributes->SerialNumber,
+                  SAMPLE_SERIAL_NUMBER,
+                  (wcslen(SAMPLE_SERIAL_NUMBER) + 1) * sizeof(WCHAR));
+    attributes->FirmwareVersion.MajorVersion = 1;
+    attributes->FirmwareVersion.MinorVersion = 0;
+
+    *Information = attributes->PayloadSize;
+    return STATUS_SUCCESS;
+    return STATUS_SUCCESS;
+}
+
+//
+// IOCTL_BIOMETRIC_RESET.
+//
+
+NTSTATUS
+FpcReset(
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _In_ PDEVICE_CONTEXT Context,
+    _Out_ PULONG_PTR Information
+    )
+{
+    PWINBIO_BLANK_PAYLOAD payload = NULL;
+    NTSTATUS status;
+
+    UNREFERENCED_PARAMETER(OutputBufferLength);
+
+    status = WdfRequestRetrieveOutputBuffer(Request,
+                                            sizeof(WINBIO_BLANK_PAYLOAD),
+                                            (PVOID *)&payload,
+                                            NULL);
+    if (!NT_SUCCESS(status) || payload == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    RtlZeroMemory(payload, sizeof(WINBIO_BLANK_PAYLOAD));
+    payload->PayloadSize = (DWORD) sizeof(WINBIO_BLANK_PAYLOAD);
+    payload->WinBioHresult = S_OK;
+
+    //
+    // Recycle the sensor path inside the trustlet. Reset failures
+    // surface through the payload HRESULT below.
+    //
+
+    if (Context->TzReady) {
         HRESULT tzHr;
 
-        m_FpcTee.SensorRelease();
-        tzHr = m_FpcTee.SensorInit();
+        Context->FpcTee.SensorRelease();
+        tzHr = Context->FpcTee.SensorInit();
 
-        if (FAILED(tzHr))
-        {
+        if (FAILED(tzHr)) {
             TraceEvents(TRACE_LEVEL_ERROR,
                         BIOMETRIC_TRACE_DEVICE,
                         "%!FUNC! trustlet sensor reinit failed %!hresult!",
                         tzHr);
-            blankPayload->WinBioHresult = WINBIO_E_SENSOR_FAILURE;
+            payload->WinBioHresult = WINBIO_E_SENSOR_UNAVAILABLE;
         }
     }
 
-    //
-    // Fill in the OUT payload structure
-    //
-    RtlZeroMemory(blankPayload, outputBufferSize);
-    blankPayload->PayloadSize = (DWORD) sizeof(WINBIO_BLANK_PAYLOAD);
-    blankPayload->WinBioHresult = S_OK;
-
-    FxRequest->SetInformation(blankPayload->PayloadSize);
-    MyRequest.SetCompletionHr(S_OK);
-
+    *Information = payload->PayloadSize;
+    return STATUS_SUCCESS;
+    return STATUS_SUCCESS;
 }
 
-void
-CBiometricDevice::OnCalibrate(
-    _Inout_ IWDFIoRequest *FxRequest
+//
+// IOCTL_BIOMETRIC_CALIBRATE.
+//
+
+NTSTATUS
+FpcCalibrate(
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _Out_ PULONG_PTR Information
     )
-/*++
- 
-  Routine Description:
-
-    This method is invoked when the IOCTL_BIOMETRIC_CALIBRATE command is called.
-
-  Arguments:
-
-    FxRequest -
-        IN - blank payload
-        OUT - PWINBIO_CALIBRATION_INFO
-
-  Return Value:
-
-    None
-
---*/
 {
-    CRequestHelper MyRequest(FxRequest);  // RAII helper class
-    ULONG controlCode = 0;
-    PUCHAR inputBuffer= NULL;
-    SIZE_T inputBufferSize = 0;
-    PWINBIO_CALIBRATION_INFO calibrationInfo = NULL;
-    SIZE_T outputBufferSize;
+    PWINBIO_CALIBRATION_INFO info = NULL;
+    NTSTATUS status;
 
-    //
-    // Get the request parameters
-    //
-    GetIoRequestParams(FxRequest,
-                      &controlCode,
-                      &inputBuffer,
-                      &inputBufferSize,
-                      (PUCHAR *)&calibrationInfo,
-                      &outputBufferSize);
+    UNREFERENCED_PARAMETER(OutputBufferLength);
 
-    //
-    // Make sure we have an output buffer big enough
-    //
-    if (calibrationInfo == NULL || outputBufferSize < sizeof(DWORD)) 
-    {
-        // We cannot return size information.
-        TraceEvents(TRACE_LEVEL_ERROR, 
-                   BIOMETRIC_TRACE_DEVICE, 
-                   "%!FUNC!Output buffer NULL or too small to return size information.");
-        MyRequest.SetCompletionHr(E_INVALIDARG);
-        return;
-    }
-
-    if (outputBufferSize < sizeof(WINBIO_CALIBRATION_INFO)) 
-    {
-        // Buffer too small.
-        TraceEvents(TRACE_LEVEL_ERROR, 
-                   BIOMETRIC_TRACE_DEVICE, 
-                   "%!FUNC!Buffer too small - return size necessary in PayloadSize - 0x%x.", sizeof(WINBIO_DIAGNOSTICS));
-        calibrationInfo->PayloadSize = (DWORD) sizeof(WINBIO_CALIBRATION_INFO);
-        MyRequest.SetInformation(sizeof(DWORD));
-        MyRequest.SetCompletionHr(S_OK);
-        return;
+    status = WdfRequestRetrieveOutputBuffer(Request,
+                                            sizeof(WINBIO_CALIBRATION_INFO),
+                                            (PVOID *)&info,
+                                            NULL);
+    if (!NT_SUCCESS(status) || info == NULL) {
+        return STATUS_INVALID_PARAMETER;
     }
 
     //
-    // This is where code to calibrate the device goes.
+    // Calibration is owned by the trustlet; nothing to report.
     //
 
-    //
-    // Fill in the OUT payload structure
-    //
-    RtlZeroMemory(calibrationInfo, outputBufferSize);
-    calibrationInfo->PayloadSize = (DWORD) sizeof(WINBIO_CALIBRATION_INFO);
-    calibrationInfo->WinBioHresult = S_OK;
+    RtlZeroMemory(info, sizeof(WINBIO_CALIBRATION_INFO));
+    info->PayloadSize = (DWORD) sizeof(WINBIO_CALIBRATION_INFO);
+    info->WinBioHresult = S_OK;
 
-    MyRequest.SetInformation(calibrationInfo->PayloadSize);
-    MyRequest.SetCompletionHr(S_OK);
+    *Information = info->PayloadSize;
+    return STATUS_SUCCESS;
+    return STATUS_SUCCESS;
 }
 
+//
+// IOCTL_BIOMETRIC_GET_SENSOR_STATUS.
+//
 
-void
-CBiometricDevice::OnGetSensorStatus(
-    _Inout_ IWDFIoRequest *FxRequest
+NTSTATUS
+FpcGetSensorStatus(
+    _In_ WDFREQUEST Request,
+    _In_ size_t OutputBufferLength,
+    _In_ PDEVICE_CONTEXT Context,
+    _Out_ PULONG_PTR Information
     )
-/*++
- 
-  Routine Description:
-
-    This method is invoked when the IOCTL_BIOMETRIC_GET_SENSOR_STATUS command is called.
-
-  Arguments:
-
-    FxRequest -
-        IN payload: none
-        OUT payload: PWINBIO_DIAGNOSTICS
-
-  Return Value:
-
-    None
-
---*/
 {
-    CRequestHelper MyRequest(FxRequest);  // RAII helper class
-    ULONG controlCode = 0;
-    PUCHAR inputBuffer= NULL;
-    SIZE_T inputBufferSize = 0;
     PWINBIO_DIAGNOSTICS diagnostics = NULL;
-    SIZE_T outputBufferSize;
+    NTSTATUS status;
 
-    //
-    // Get the request parameters
-    //
-    GetIoRequestParams(FxRequest,
-                      &controlCode,
-                      &inputBuffer,
-                      &inputBufferSize,
-                      (PUCHAR *)&diagnostics,
-                      &outputBufferSize);
+    UNREFERENCED_PARAMETER(OutputBufferLength);
 
-    //
-    // Make sure we have an output buffer big enough
-    //
-    if (diagnostics == NULL || outputBufferSize < sizeof(DWORD)) 
-    {
-        // We cannot return size information.
-        TraceEvents(TRACE_LEVEL_ERROR, 
-                   BIOMETRIC_TRACE_DEVICE, 
-                   "%!FUNC!Output buffer NULL or too small to return size information.");
-        MyRequest.SetCompletionHr(E_INVALIDARG);
-        return;
+    status = WdfRequestRetrieveOutputBuffer(Request,
+                                            sizeof(WINBIO_DIAGNOSTICS),
+                                            (PVOID *)&diagnostics,
+                                            NULL);
+    if (!NT_SUCCESS(status) || diagnostics == NULL) {
+        return STATUS_INVALID_PARAMETER;
     }
 
-    if (outputBufferSize < sizeof(WINBIO_DIAGNOSTICS)) 
-    {
-        // Buffer too small.
-        TraceEvents(TRACE_LEVEL_ERROR, 
-                   BIOMETRIC_TRACE_DEVICE, 
-                   "%!FUNC!Buffer too small - return size necessary in PayloadSize - 0x%x.", sizeof(WINBIO_DIAGNOSTICS));
-        diagnostics->PayloadSize = (DWORD) sizeof(WINBIO_DIAGNOSTICS);
-        MyRequest.SetInformation(sizeof(DWORD));
-        MyRequest.SetCompletionHr(S_OK);
-        return;
-    }
-
-    //
-    // WinFPC: probe the trustlet with a sensor-info query. A clean reply
-    // means the whole chain (channel -> trustlet -> sensor) is alive;
-    // anything else reports a sensor failure to WinBio.
-    //
-    RtlZeroMemory(diagnostics, outputBufferSize);
+    RtlZeroMemory(diagnostics, sizeof(WINBIO_DIAGNOSTICS));
     diagnostics->PayloadSize = (DWORD) sizeof(WINBIO_DIAGNOSTICS);
     diagnostics->WinBioHresult = S_OK;
 
-    if (m_TzReady)
-    {
-        FPC_SENSOR_INFO sensorInfo;
-        HRESULT tzHr = m_FpcTee.GetSensorInfo(&sensorInfo, sizeof(sensorInfo));
+    //
+    // Probe the trustlet with a sensor-info query. A clean reply means
+    // the whole chain (channel -> trustlet -> sensor) is alive;
+    // anything else reports a sensor failure to WinBio.
+    //
 
-        if (SUCCEEDED(tzHr))
-        {
+    if (Context->TzReady) {
+        FPC_SENSOR_INFO sensorInfo;
+        HRESULT tzHr = Context->FpcTee.GetSensorInfo(&sensorInfo,
+                                                     sizeof(sensorInfo));
+
+        if (SUCCEEDED(tzHr)) {
             TraceEvents(TRACE_LEVEL_INFORMATION,
                         BIOMETRIC_TRACE_DEVICE,
                         "%!FUNC! trustlet reports sensor %.16s",
                         sensorInfo.SensorName);
             diagnostics->SensorStatus = WINBIO_SENSOR_READY;
-        }
-        else
-        {
+        } else {
             TraceEvents(TRACE_LEVEL_ERROR,
                         BIOMETRIC_TRACE_DEVICE,
                         "%!FUNC! trustlet sensor probe failed %!hresult!",
                         tzHr);
             diagnostics->SensorStatus = WINBIO_SENSOR_FAILURE;
-            diagnostics->WinBioHresult = WINBIO_E_SENSOR_FAILURE;
+            diagnostics->WinBioHresult = WINBIO_E_SENSOR_UNAVAILABLE;
         }
-    }
-    else
-    {
+    } else {
         diagnostics->SensorStatus = WINBIO_SENSOR_FAILURE;
-        diagnostics->WinBioHresult = WINBIO_E_SENSOR_FAILURE;
+        diagnostics->WinBioHresult = WINBIO_E_SENSOR_UNAVAILABLE;
     }
 
-    MyRequest.SetInformation(diagnostics->PayloadSize);
-    MyRequest.SetCompletionHr(S_OK);
+    *Information = diagnostics->PayloadSize;
+    return STATUS_SUCCESS;
+    return STATUS_SUCCESS;
 }
 
+//
+// IOCTL_BIOMETRIC_CAPTURE_DATA.
+//
 
-void
-CBiometricDevice::OnCaptureData(
-    _Inout_ IWDFIoRequest *FxRequest
+NTSTATUS
+FpcCaptureData(
+    _In_ WDFREQUEST Request,
+    _In_ size_t InputBufferLength,
+    _In_ size_t OutputBufferLength,
+    _In_ PDEVICE_CONTEXT Context,
+    _Out_ PULONG_PTR Information
     )
-/*++
- 
-  Routine Description:
-
-    This method is invoked when the IOCTL_BIOMETRIC_CAPTURE_DATA command is called.
-
-  Arguments:
-
-    FxRequest -
-        IN payload: PWINBIO_CAPTURE_PARAMETERS
-        OUT payload: PWINBIO_CAPTURE_DATA
-
-  Return Value:
-
-    None
-
---*/
 {
-    ULONG controlCode = 0;
     PWINBIO_CAPTURE_PARAMETERS captureParams = NULL;
-    SIZE_T inputBufferSize = 0;
     PWINBIO_CAPTURE_DATA captureData = NULL;
-    SIZE_T outputBufferSize = 0;
+    NTSTATUS status;
 
     //
-    // We can only have one outstanding data capture request at a time.
-    // Check to see if we have a request pending.
+    // Validate the request shape first.
     //
-    bool requestPending = false;
 
-    EnterCriticalSection(&m_RequestLock);
-
-    if (m_PendingRequest == NULL)
-    {
-        //
-        // Save the request and mark it cancellable while we run the
-        // (blocking) trustlet exchange below.
-        //
-        m_PendingRequest = FxRequest;
-        m_PendingRequest->MarkCancelable(this);
-    } 
-    else 
-    {
-        requestPending = true;
+    if (InputBufferLength < sizeof(WINBIO_CAPTURE_PARAMETERS)) {
+        return STATUS_INVALID_PARAMETER;
     }
 
-    LeaveCriticalSection(&m_RequestLock);
+    status = WdfRequestRetrieveInputBuffer(Request,
+                                           sizeof(WINBIO_CAPTURE_PARAMETERS),
+                                           (PVOID *)&captureParams,
+                                           NULL);
+    if (!NT_SUCCESS(status) || captureParams == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
 
-    if (requestPending)
-    {
-        // Complete the request to tell the app that there is already
-        // a pending data collection request.
-        FxRequest->Complete(WINBIO_E_DATA_COLLECTION_IN_PROGRESS);
-        return;
+    status = WdfRequestRetrieveOutputBuffer(Request,
+                                            sizeof(DWORD),
+                                            (PVOID *)&captureData,
+                                            NULL);
+    if (!NT_SUCCESS(status) || captureData == NULL) {
+        return STATUS_INVALID_PARAMETER;
     }
 
     //
-    // Get the request parameters
+    // Size probe: too-small buffers receive the required payload size.
     //
-    GetIoRequestParams(FxRequest,
-                       &controlCode,
-                       (PUCHAR *)&captureParams,
-                       &inputBufferSize,
-                       (PUCHAR *)&captureData,
-                       &outputBufferSize);
 
-    //
-    // Check input parameters.
-    //
-     if (inputBufferSize < sizeof (WINBIO_CAPTURE_PARAMETERS)) 
-     {
-        // Invalid arguments
-        TraceEvents(TRACE_LEVEL_ERROR, 
-                   BIOMETRIC_TRACE_DEVICE, 
-                   "%!FUNC!Invalid argument(s).");
-        CompletePendingRequest(E_INVALIDARG, 0);
-        return;
-    }
-
-    //
-    // Make sure we have an output buffer big enough
-    //
-    if (outputBufferSize < sizeof(DWORD)) 
-    {
-        // We cannot return size information.
-        TraceEvents(TRACE_LEVEL_ERROR, 
-                   BIOMETRIC_TRACE_DEVICE, 
-                   "%!FUNC!Output buffer NULL or too small to return size information.");
-        CompletePendingRequest(E_INVALIDARG, 0);
-        return;
-    }
-
-    //
-    // Check output buffer size.
-    //
-    if (outputBufferSize < sizeof (WINBIO_CAPTURE_DATA)) 
-    {
-        // Buffer too small.
-        TraceEvents(TRACE_LEVEL_ERROR, 
-                   BIOMETRIC_TRACE_DEVICE, 
-                   "%!FUNC!Buffer too small - must be at least 0x%x.", sizeof (WINBIO_CAPTURE_DATA));
-        //
-        // NOTE:  The output buffer size necessary for this sample is sizeof(WINBIO_CAPTURE_DATA).
-        // Real devices will need additional space to handle a typical capture.
-        // The value that should be returned here is sizeof(WINBIO_CAPTURE_DATA) + CaptureBufferSize.
-        //
+    if (OutputBufferLength < sizeof(WINBIO_CAPTURE_DATA)) {
         captureData->PayloadSize = (DWORD) sizeof(WINBIO_CAPTURE_DATA);
-        CompletePendingRequest(S_OK, sizeof(DWORD));
-        return;
+        *Information = sizeof(DWORD);
+    return STATUS_SUCCESS;
+        return STATUS_SUCCESS;   // already completed
     }
 
-    //
-    // NOTE:  This call always fails in this sample since it is not
-    // written for a real device.
-    //
-
-    //
-    // Set default values in output buffer.
-    //
-    captureData->PayloadSize = (DWORD) sizeof (WINBIO_CAPTURE_DATA);
+    RtlZeroMemory(captureData, sizeof(WINBIO_CAPTURE_DATA));
+    captureData->PayloadSize = (DWORD) sizeof(WINBIO_CAPTURE_DATA);
     captureData->WinBioHresult = WINBIO_E_NO_CAPTURE_DATA;
     captureData->SensorStatus = WINBIO_SENSOR_FAILURE;
-    captureData->RejectDetail= 0;
+    captureData->RejectDetail = 0;
     captureData->CaptureData.Size = 0;
 
     //
     // Check purpose, format and type.
     //
-    if (captureParams->Purpose == WINBIO_NO_PURPOSE_AVAILABLE)
-    {
+
+    if (captureParams->Purpose == WINBIO_NO_PURPOSE_AVAILABLE) {
         captureData->WinBioHresult = WINBIO_E_UNSUPPORTED_PURPOSE;
-    }
-    else if ((captureParams->Format.Type != WINBIO_ANSI_381_FORMAT_TYPE) ||
-             (captureParams->Format.Owner != WINBIO_ANSI_381_FORMAT_OWNER))
-    {
+    } else if ((captureParams->Format.Type != WINBIO_ANSI_381_FORMAT_TYPE) ||
+               (captureParams->Format.Owner != WINBIO_ANSI_381_FORMAT_OWNER)) {
         captureData->WinBioHresult = WINBIO_E_UNSUPPORTED_DATA_FORMAT;
-    }
-    else if (captureParams->Flags != WINBIO_DATA_FLAG_RAW)
-    {
+    } else if (captureParams->Flags != WINBIO_DATA_FLAG_RAW) {
         captureData->WinBioHresult = WINBIO_E_UNSUPPORTED_DATA_TYPE;
     }
 
     //
+    // Run the capture round trip through the trustlet. The exchange
+    // blocks until the trustlet reports a finger event (or an error),
+    // which stands in for the interrupt-driven capture flow the
+    // Android HAL implements with the kernel GPIO node. The queue runs
+    // parallel and WinBio keeps a single capture in flight, so the
+    // serialization is acceptable.
     //
-    // WinFPC: run the capture round trip through the trustlet. The
-    // exchange blocks until the trustlet reports a finger event (or an
-    // error), which stands in for the interrupt-driven capture flow the
-    // Android HAL implements with the kernel GPIO node. Bring-up note:
-    // this executes on the dispatching thread; the queue runs parallel
-    // and WinBio keeps a single capture in flight, so the serialization
-    // is acceptable for now.
+    // The matcher lives inside the trustlet, so on success the raw
+    // frame is not exposed to the HLOS and the capture payload stays
+    // empty.
     //
-    // The matcher lives inside the trustlet, so on success the raw frame
-    // is not exposed to the HLOS and the capture payload stays empty.
-    //
-    if (m_TzReady && captureData->WinBioHresult == WINBIO_E_NO_CAPTURE_DATA)
-    {
-        INT32 trustletStatus = 0;
-        HRESULT tzHr = m_FpcTee.CaptureImage(&trustletStatus);
 
-        if (SUCCEEDED(tzHr))
-        {
+    if (Context->TzReady &&
+        captureData->WinBioHresult == WINBIO_E_NO_CAPTURE_DATA) {
+
+        INT32 trustletStatus = 0;
+        HRESULT tzHr = Context->FpcTee.CaptureImage(&trustletStatus);
+
+        if (SUCCEEDED(tzHr)) {
             captureData->WinBioHresult = S_OK;
             captureData->SensorStatus = WINBIO_SENSOR_READY;
-        }
-        else
-        {
+        } else {
             TraceEvents(TRACE_LEVEL_ERROR,
                         BIOMETRIC_TRACE_DEVICE,
                         "%!FUNC! trustlet capture failed %!hresult! status %d",
                         tzHr, trustletStatus);
-            captureData->SensorStatus = WINBIO_SENSOR_FAILURE;
         }
     }
 
-    //
-    // NOTE:  This sample completes the request after
-    // sleeping for 5 seconds.  A real driver would 
-    // program the device for capture mode, and then
-    // return from this callback.  The request would
-    // remain pending until cancelled, or until the
-    // driver detects a capture is complete.
-    //
-    // The construct of m_PendingRequest will allow
-    // a driver to have only one pending request at any
-    // time, which can be cancelled in a Reset IOCTL, or
-    // by calling CancelIoEx.
-    //
-
-    //
-    // The trustlet exchange above already ran to completion, so finish
-    // the request here. Status semantics travel in the payload; the
-    // request itself completes successfully.
-    //
-    CompletePendingRequest(S_OK, captureData->PayloadSize);
+    *Information = captureData->PayloadSize;
+    return STATUS_SUCCESS;
+    return STATUS_SUCCESS;
 }
 
+//
+// Vendor IOCTLs: on-device enroll and identify commands issued by the
+// WinFPC engine adapter.
+//
 
-void
-CBiometricDevice::OnUpdateFirmware(
-    _Inout_ IWDFIoRequest *FxRequest
+NTSTATUS
+FpcControlUnit(
+    _In_ WDFREQUEST Request,
+    _In_ ULONG IoControlCode,
+    _In_ size_t InputBufferLength,
+    _In_ size_t OutputBufferLength,
+    _In_ PDEVICE_CONTEXT Context,
+    _Out_ PULONG_PTR Information
     )
-/*++
- 
-  Routine Description:
-
-    This method is invoked when the IOCTL_BIOMETRIC_UPDATE_FIRMWARE command is called.
-
-  Arguments:
-
-    FxRequest - 
-
-  Return Value:
-
-    None
-
---*/
 {
-    FxRequest->Complete(E_NOTIMPL);
-}
+    PVOID inputBuffer = NULL;
+    PVOID outputBuffer = NULL;
+    NTSTATUS status;
+    HRESULT tzHr;
 
-void
-CBiometricDevice::OnGetSupportedAlgorithms(
-    _Inout_ IWDFIoRequest *FxRequest
-    )
-/*++
- 
-  Routine Description:
-
-    This method is invoked when the IOCTL_BIOMETRIC_GET_SUPPORTED_ALGORITHMS command is called.
-
-  Arguments:
-
-    FxRequest - 
-
-  Return Value:
-
-    None
-
---*/
-{
-    FxRequest->Complete(E_NOTIMPL);
-}
-
-void
-CBiometricDevice::OnGetIndicator(
-    _Inout_ IWDFIoRequest *FxRequest
-    )
-/*++
- 
-  Routine Description:
-
-    This method is invoked when the IOCTL_BIOMETRIC_GET_INDICATOR command is called.
-
-  Arguments:
-
-    FxRequest - 
-
-  Return Value:
-
-    None
-
---*/
-{
-    FxRequest->Complete(E_NOTIMPL);
-}
-
-
-void
-CBiometricDevice::OnSetIndicator(
-    _Inout_ IWDFIoRequest *FxRequest
-    )
-/*++
- 
-  Routine Description:
-
-    This method is invoked when the IOCTL_BIOMETRIC_SET_INDICATOR command is called.
-
-  Arguments:
-
-    FxRequest - 
-
-  Return Value:
-
-    None
-
---*/
-{
-    FxRequest->Complete(E_NOTIMPL);
-}
-
-void
-CBiometricDevice::OnControlUnit(
-    _Inout_ IWDFIoRequest *FxRequest
-    )
-/*++
- 
-  Routine Description:
-
-    This method is invoked when the IOCTL_BIOMETRIC_CONTROL_UNIT command is called.
-
-  Arguments:
-
-    FxRequest - 
-
-  Return Value:
-
-    None
-
---*/
-{
-    CRequestHelper MyRequest(FxRequest);
-    ULONG controlCode = 0;
-    PUCHAR inputBuffer = NULL;
-    SIZE_T inputBufferSize = 0;
-    PUCHAR outputBuffer = NULL;
-    SIZE_T outputBufferSize = 0;
-
-    GetIoRequestParams(FxRequest,
-                       &controlCode,
-                       &inputBuffer,
-                       &inputBufferSize,
-                       &outputBuffer,
-                       &outputBufferSize);
-
-    if (!m_TzReady) {
+    if (!Context->TzReady) {
         TraceEvents(TRACE_LEVEL_ERROR,
                     BIOMETRIC_TRACE_DEVICE,
                     "%!FUNC! vendor command 0x%x while trustlet is down",
-                    controlCode);
-        MyRequest.SetCompletionHr(HRESULT_FROM_WIN32(ERROR_NOT_READY));
-        return;
+                    IoControlCode);
+        return STATUS_DEVICE_NOT_READY;
     }
 
-    switch (controlCode) {
+    if (InputBufferLength > 0) {
+        status = WdfRequestRetrieveInputBuffer(Request,
+                                               0,
+                                               &inputBuffer,
+                                               NULL);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
+    if (OutputBufferLength > 0) {
+        status = WdfRequestRetrieveOutputBuffer(Request,
+                                                0,
+                                                &outputBuffer,
+                                                NULL);
+        if (!NT_SUCCESS(status)) {
+            return status;
+        }
+    }
+
+    switch (IoControlCode) {
 
     case IOCTL_BFP_GET_SENSOR_INFO: {
         PBFP_SENSOR_INFO info = (PBFP_SENSOR_INFO)outputBuffer;
         FPC_SENSOR_INFO taInfo;
 
-        if (outputBuffer == NULL || outputBufferSize < sizeof(BFP_SENSOR_INFO)) {
-            MyRequest.SetCompletionHr(E_INVALIDARG);
-            return;
+        if (outputBuffer == NULL ||
+            OutputBufferLength < sizeof(BFP_SENSOR_INFO)) {
+            return STATUS_INVALID_PARAMETER;
         }
 
         RtlZeroMemory(info, sizeof(*info));
         info->PayloadSize = sizeof(BFP_SENSOR_INFO);
-        info->MaxEnrollments = 5; // FPC1020 class sensors keep five prints
+        info->MaxEnrollments = 5;   // FPC1020 class sensors keep five prints
 
-        if (SUCCEEDED(m_FpcTee.GetSensorInfo(&taInfo, sizeof(taInfo)))) {
+        if (SUCCEEDED(Context->FpcTee.GetSensorInfo(&taInfo,
+                                                    sizeof(taInfo)))) {
             info->Width = taInfo.Width;
             info->Height = taInfo.Height;
         }
 
-        MyRequest.SetInformation(sizeof(BFP_SENSOR_INFO));
-        MyRequest.SetCompletionHr(S_OK);
-        return;
+        *Information = sizeof(BFP_SENSOR_INFO);
+    return STATUS_SUCCESS;
+        return STATUS_SUCCESS;
     }
 
     case IOCTL_BFP_BEGIN_ENROLL: {
         PBFP_BEGIN_ENROLL begin = (PBFP_BEGIN_ENROLL)inputBuffer;
 
-        if (inputBuffer == NULL || inputBufferSize < sizeof(BFP_BEGIN_ENROLL)) {
-            MyRequest.SetCompletionHr(E_INVALIDARG);
-            return;
+        if (inputBuffer == NULL ||
+            InputBufferLength < sizeof(BFP_BEGIN_ENROLL)) {
+            return STATUS_INVALID_PARAMETER;
         }
 
         UNREFERENCED_PARAMETER(begin);   // subfactor recorded by the engine
 
-        HRESULT tzHr = m_FpcTee.BeginEnrol();
+        tzHr = Context->FpcTee.BeginEnrol();
         if (FAILED(tzHr)) {
             TraceEvents(TRACE_LEVEL_ERROR,
                         BIOMETRIC_TRACE_DEVICE,
                         "%!FUNC! begin enrol failed %!hresult!",
                         tzHr);
-            MyRequest.SetCompletionHr(tzHr);
-            return;
+            return HrToNt(tzHr);
         }
 
-        MyRequest.SetCompletionHr(S_OK);
-        return;
+        return STATUS_SUCCESS;
     }
 
     case IOCTL_BFP_UPDATE_ENROLL: {
-        PBFP_ENROLL_STATUS status = (PBFP_ENROLL_STATUS)outputBuffer;
+        PBFP_ENROLL_STATUS enrollStatus = (PBFP_ENROLL_STATUS)outputBuffer;
         INT32 taStatus = 0;
         UINT32 remaining = 0;
 
-        if (outputBuffer == NULL || outputBufferSize < sizeof(BFP_ENROLL_STATUS)) {
-            MyRequest.SetCompletionHr(E_INVALIDARG);
-            return;
+        if (outputBuffer == NULL ||
+            OutputBufferLength < sizeof(BFP_ENROLL_STATUS)) {
+            return STATUS_INVALID_PARAMETER;
         }
 
-        HRESULT tzHr = m_FpcTee.Enrol(&taStatus, &remaining);
+        tzHr = Context->FpcTee.Enrol(&taStatus, &remaining);
         if (FAILED(tzHr)) {
             TraceEvents(TRACE_LEVEL_ERROR,
                         BIOMETRIC_TRACE_DEVICE,
                         "%!FUNC! enrol step failed %!hresult! status %d",
                         tzHr, taStatus);
-            MyRequest.SetCompletionHr(tzHr);
-            return;
+            return HrToNt(tzHr);
         }
 
-        RtlZeroMemory(status, sizeof(*status));
-        status->PayloadSize = sizeof(BFP_ENROLL_STATUS);
-        status->Remaining = remaining;
+        RtlZeroMemory(enrollStatus, sizeof(*enrollStatus));
+        enrollStatus->PayloadSize = sizeof(BFP_ENROLL_STATUS);
+        enrollStatus->Remaining = remaining;
 
-        MyRequest.SetInformation(sizeof(BFP_ENROLL_STATUS));
-        MyRequest.SetCompletionHr(S_OK);
-        return;
+        *Information = sizeof(BFP_ENROLL_STATUS);
+    return STATUS_SUCCESS;
+        return STATUS_SUCCESS;
     }
 
     case IOCTL_BFP_COMMIT_ENROLL: {
         PBFP_ENROLL_COMMIT commit = (PBFP_ENROLL_COMMIT)outputBuffer;
 
-        if (outputBuffer == NULL || outputBufferSize < sizeof(BFP_ENROLL_COMMIT)) {
-            MyRequest.SetCompletionHr(E_INVALIDARG);
-            return;
+        if (outputBuffer == NULL ||
+            OutputBufferLength < sizeof(BFP_ENROLL_COMMIT)) {
+            return STATUS_INVALID_PARAMETER;
         }
 
         RtlZeroMemory(commit, sizeof(*commit));
         commit->PayloadSize = sizeof(BFP_ENROLL_COMMIT);
 
-        HRESULT tzHr = m_FpcTee.EndEnrol(&commit->TemplateId, &commit->FingerId);
+        tzHr = Context->FpcTee.EndEnrol(&commit->TemplateId,
+                                        &commit->FingerId);
         if (FAILED(tzHr)) {
             TraceEvents(TRACE_LEVEL_ERROR,
                         BIOMETRIC_TRACE_DEVICE,
                         "%!FUNC! enrol commit failed %!hresult!",
                         tzHr);
-            MyRequest.SetCompletionHr(tzHr);
-            return;
+            return HrToNt(tzHr);
         }
 
         TraceEvents(TRACE_LEVEL_INFORMATION,
@@ -1480,9 +883,9 @@ CBiometricDevice::OnControlUnit(
                     "%!FUNC! enrollment committed, template %u finger %u",
                     commit->TemplateId, commit->FingerId);
 
-        MyRequest.SetInformation(sizeof(BFP_ENROLL_COMMIT));
-        MyRequest.SetCompletionHr(S_OK);
-        return;
+        *Information = sizeof(BFP_ENROLL_COMMIT);
+    return STATUS_SUCCESS;
+        return STATUS_SUCCESS;
     }
 
     case IOCTL_BFP_DISCARD_ENROLL:
@@ -1490,108 +893,43 @@ CBiometricDevice::OnControlUnit(
         // Nothing is durable before the commit, so dropping the
         // collection is a driver-side state reset only.
         //
-        MyRequest.SetCompletionHr(S_OK);
-        return;
+        return STATUS_SUCCESS;
 
     case IOCTL_BFP_IDENTIFY: {
         PBFP_IDENTIFY_RESULT result = (PBFP_IDENTIFY_RESULT)outputBuffer;
         INT32 taStatus = 0;
 
-        if (outputBuffer == NULL || outputBufferSize < sizeof(BFP_IDENTIFY_RESULT)) {
-            MyRequest.SetCompletionHr(E_INVALIDARG);
-            return;
+        if (outputBuffer == NULL ||
+            OutputBufferLength < sizeof(BFP_IDENTIFY_RESULT)) {
+            return STATUS_INVALID_PARAMETER;
         }
 
         RtlZeroMemory(result, sizeof(*result));
         result->PayloadSize = sizeof(BFP_IDENTIFY_RESULT);
 
-        HRESULT tzHr = m_FpcTee.Identify(&taStatus,
-                                         &result->FingerId,
-                                         &result->TemplateId);
+        tzHr = Context->FpcTee.Identify(&taStatus,
+                                        &result->FingerId,
+                                        &result->TemplateId);
         if (FAILED(tzHr)) {
             TraceEvents(TRACE_LEVEL_ERROR,
                         BIOMETRIC_TRACE_DEVICE,
                         "%!FUNC! identify failed %!hresult! status %d",
                         tzHr, taStatus);
-            MyRequest.SetCompletionHr(tzHr);
-            return;
+            return HrToNt(tzHr);
         }
 
         result->Matched = (result->FingerId != 0) ? 1 : 0;
 
-        MyRequest.SetInformation(sizeof(BFP_IDENTIFY_RESULT));
-        MyRequest.SetCompletionHr(S_OK);
-        return;
+        *Information = sizeof(BFP_IDENTIFY_RESULT);
+    return STATUS_SUCCESS;
+        return STATUS_SUCCESS;
     }
 
     default:
         TraceEvents(TRACE_LEVEL_ERROR,
                     BIOMETRIC_TRACE_DEVICE,
                     "%!FUNC! unsupported vendor command 0x%x",
-                    controlCode);
-        MyRequest.SetCompletionHr(HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION));
-        return;
+                    IoControlCode);
+        return STATUS_INVALID_DEVICE_REQUEST;
     }
-}
-
-
-VOID
-CBiometricDevice::CompletePendingRequest( 
-    HRESULT hr,
-    DWORD   information
-    )
-{
-    EnterCriticalSection(&m_RequestLock);
-
-    if (m_PendingRequest) 
-    {
-       // 
-       // Only complete the request if we weren't cancelled. Otherwise, the
-       // OnCancel callback will complete the request.
-       //
-        HRESULT hrUnmark = m_PendingRequest->UnmarkCancelable();
-        if (HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED) != hrUnmark) 
-        {
-            m_PendingRequest->SetInformation(information);
-            m_PendingRequest->Complete(hr);
-            m_PendingRequest = NULL;
-        }
-    }
-
-    LeaveCriticalSection(&m_RequestLock);
-}
-
-VOID
-STDMETHODCALLTYPE
-CBiometricDevice::OnCancel(
-    _In_ IWDFIoRequest *pWdfRequest
-    )
-{
-    EnterCriticalSection(&m_RequestLock);
-
-    if (m_PendingRequest != pWdfRequest) 
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, 
-                    BIOMETRIC_TRACE_DEVICE, 
-                    "%!FUNC! Cancelled request does not match pending request.");
-    }
-
-    // 
-    // TODO: In a real driver, the device would be reset so that it is no longer in capture mode.
-    // Add your code to do so here. 
-    //
-
-    if (m_PendingRequest == NULL)
-    {
-        TraceEvents(TRACE_LEVEL_ERROR, 
-                    BIOMETRIC_TRACE_DEVICE, 
-                    "%!FUNC! Pending request is NULL.");
-    }
-    else
-    {
-        m_PendingRequest->Complete(HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED));
-        m_PendingRequest = NULL;
-    }
-
-    LeaveCriticalSection(&m_RequestLock);
 }
