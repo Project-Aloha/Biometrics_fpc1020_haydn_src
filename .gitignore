@@ -1,0 +1,21 @@
+# Local research / board materials stay out of the driver repository
+/acpi/
+/tools/
+
+# Generated trustlet images (rebuilt from the vendor modem image set)
+/ta-out/
+/tree-ext/out/
+
+# Build artifacts
+[Xx]64/
+[Dd]ebug/
+[Rr]elease/
+build/
+*.obj
+*.pdb
+*.ipdb
+*.iobj
+*.wrn
+*.err
+*.log
+.vs/
