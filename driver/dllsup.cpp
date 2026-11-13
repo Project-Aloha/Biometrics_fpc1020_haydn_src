@@ -29,7 +29,7 @@ Environment:
 // This GUID goes in the inf file in the DriverCLSID value for the service binary
 // {F1CB3C15-A916-47bc-BEA1-D5D4163BC6AE}
 //
-const CLSID CLSID_BiometricUsbSample = 
+const CLSID CLSID_BiometricDevice = 
 { 0xf1cb3c15, 0xa916, 0x47bc, { 0xbe, 0xa1, 0xd5, 0xd4, 0x16, 0x3b, 0xc6, 0xae } };
 
 

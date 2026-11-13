@@ -49,18 +49,6 @@ Environment:
 #include "limits.h"
 
 //
-// We need usb I/O targets to talk to the USB device.
-//
-
-#include "wudfusb.h"
-
-//
-// WinUsb structures.
-//
-
-#include "usb_hw.h"
-
-//
 // Public definitions.
 //
 #include "public.h"
@@ -146,7 +134,7 @@ typedef class CBiometricIoQueue *PCBiometricIoQueue;
 // TODO: Put strings specific to your device here.
 //
 
-#define MYDRIVER_TRACING_ID      L"Microsoft\\UMDF\\Biometric USB Sample V1.0"
+#define MYDRIVER_TRACING_ID      L"WinFPC\\UMDF\\FPC1020 V1.0"
 
 #define SAMPLE_MANUFACTURER_NAME L"Fingerprint Cards AB"
 #define SAMPLE_MODEL_NAME L"FPC1020"

@@ -30,11 +30,11 @@ Environment:
 // to setup per-device handlers for a new device stack.
 //
 
-EXTERN_C const CLSID CLSID_BiometricUsbSample;
+EXTERN_C const CLSID CLSID_BiometricDevice;
 
 class CBiometricDriver :
     public CComObjectRootEx<CComMultiThreadModel>,
-    public CComCoClass<CBiometricDriver, &CLSID_BiometricUsbSample>,
+    public CComCoClass<CBiometricDriver, &CLSID_BiometricDevice>,
     public IDriverEntry
 {
 public:
@@ -92,4 +92,4 @@ public:
 
 };
 
-OBJECT_ENTRY_AUTO(CLSID_BiometricUsbSample, CBiometricDriver)
+OBJECT_ENTRY_AUTO(CLSID_BiometricDevice, CBiometricDriver)
