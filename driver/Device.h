@@ -29,25 +29,15 @@ Environment:
 //
 #include "FpcTee.h"
 
-// 
+//
 // TODO: Change this to match your device
 //
 #define NUM_WBDI_ENDPOINTS      3
 
-// 
+//
 // Power policy suspend delay time. 10 seconds.
 //
-#define WBDI_SUSPEND_DELAY      ((ULONG)(10 * 1000)) 
-
-//
-// Struct for passing parameters for capture request completion.
-//
-typedef struct _CAPTURE_SLEEP_PARAMS
-{
-    DWORD SleepValue;
-    HRESULT Hr;
-    DWORD Information;
-} CAPTURE_SLEEP_PARAMS, *PCAPTURE_SLEEP_PARAMS;
+#define WBDI_SUSPEND_DELAY      ((ULONG)(10 * 1000))
 
 
 //
@@ -80,8 +70,7 @@ public:
         m_pIUsbInterruptPipe(NULL),
         m_PendingRequest(NULL),
         m_Speed(0),
-        m_InterruptReadProblem(S_OK),
-        m_SleepThread(INVALID_HANDLE_VALUE)
+        m_InterruptReadProblem(S_OK)
     {
         InitializeCriticalSection(&m_RequestLock);
     }
@@ -155,17 +144,11 @@ private:
 
     IWDFIoRequest           *m_PendingRequest;
 
-    // 
+    //
     // Synchronization for m_PendingRequest
     //
 
     CRITICAL_SECTION        m_RequestLock;
-
-    //
-    // Handle to a thread that will sleep before completing a request.
-    //
-    HANDLE                  m_SleepThread;
-    CAPTURE_SLEEP_PARAMS    m_SleepParams;
 
     //
     // WinFPC: secure-channel session to the FPC trustlet. The channel
@@ -378,12 +361,6 @@ public:
         HRESULT hr,
         DWORD   information
         );
-
-    inline PCAPTURE_SLEEP_PARAMS
-    GetCaptureSleepParams()
-    {
-        return &m_SleepParams;
-    }
 
 };
 

@@ -24,32 +24,6 @@ Environment:
 #include "internal.h"
 #include "device.tmh"
 
-#pragma warning(disable : 4189)
-
-DWORD WINAPI
-CaptureSleepThread(
-    LPVOID lpParam
-    ) 
-{ 
-    CBiometricDevice *device = (CBiometricDevice *) lpParam;
-    PCAPTURE_SLEEP_PARAMS sleepParams = device->GetCaptureSleepParams();
-
-    //
-    // Make sure it is less than or equal to 1 minute.
-    //
-    if (sleepParams->SleepValue > 60)
-    {
-        sleepParams->SleepValue = 60;
-    }
-
-    Sleep(sleepParams->SleepValue * 1000);
-
-    device->CompletePendingRequest(sleepParams->Hr, sleepParams->Information);
-
-    return 0;
-}
-
-
 HRESULT
 CBiometricDevice::CreateInstanceAndInitialize(
     _In_ IWDFDriver *FxDriver,
@@ -383,17 +357,6 @@ Return Value:
         m_pIUsbTargetDevice->DeleteWdfObject();
     }
 
-    //
-    // This sample has a thread that will sleep for 5 seconds before
-    // completing a capture request.
-    //
-    if (m_SleepThread != INVALID_HANDLE_VALUE)
-    {
-        WaitForSingleObject(m_SleepThread, INFINITE);
-        CloseHandle(m_SleepThread);
-        m_SleepThread = INVALID_HANDLE_VALUE;
-    }
-    
     return S_OK;
 }
 
@@ -1456,12 +1419,42 @@ CBiometricDevice::OnGetSensorStatus(
     }
 
     //
-    // Fill in the OUT payload structure
+    // WinFPC: probe the trustlet with a sensor-info query. A clean reply
+    // means the whole chain (channel -> trustlet -> sensor) is alive;
+    // anything else reports a sensor failure to WinBio.
     //
     RtlZeroMemory(diagnostics, outputBufferSize);
     diagnostics->PayloadSize = (DWORD) sizeof(WINBIO_DIAGNOSTICS);
     diagnostics->WinBioHresult = S_OK;
-    diagnostics->SensorStatus = WINBIO_SENSOR_READY;
+
+    if (m_TzReady)
+    {
+        FPC_SENSOR_INFO sensorInfo;
+        HRESULT tzHr = m_FpcTee.GetSensorInfo(&sensorInfo, sizeof(sensorInfo));
+
+        if (SUCCEEDED(tzHr))
+        {
+            TraceEvents(TRACE_LEVEL_INFORMATION,
+                        BIOMETRIC_TRACE_DEVICE,
+                        "%!FUNC! trustlet reports sensor %.16s",
+                        sensorInfo.SensorName);
+            diagnostics->SensorStatus = WINBIO_SENSOR_READY;
+        }
+        else
+        {
+            TraceEvents(TRACE_LEVEL_ERROR,
+                        BIOMETRIC_TRACE_DEVICE,
+                        "%!FUNC! trustlet sensor probe failed %!hresult!",
+                        tzHr);
+            diagnostics->SensorStatus = WINBIO_SENSOR_FAILURE;
+            diagnostics->WinBioHresult = WINBIO_E_SENSOR_FAILURE;
+        }
+    }
+    else
+    {
+        diagnostics->SensorStatus = WINBIO_SENSOR_FAILURE;
+        diagnostics->WinBioHresult = WINBIO_E_SENSOR_FAILURE;
+    }
 
     MyRequest.SetInformation(diagnostics->PayloadSize);
     MyRequest.SetCompletionHr(S_OK);
@@ -1504,46 +1497,14 @@ CBiometricDevice::OnCaptureData(
 
     EnterCriticalSection(&m_RequestLock);
 
-    if (m_PendingRequest == NULL) 
+    if (m_PendingRequest == NULL)
     {
         //
-        // See if we have an active sleep thread.
-        // If so, tell it to exit.
-        // Wait for it to exit.
+        // Save the request and mark it cancellable while we run the
+        // (blocking) trustlet exchange below.
         //
-        if (m_SleepThread != INVALID_HANDLE_VALUE)
-        {
-            LeaveCriticalSection(&m_RequestLock);
-
-            // TODO: Add code to signal thread to exit.
-
-            // NOTE: Sleeping for INFINITE time is dangerous. A real driver
-            // should be able to handle the case where the thread does
-            // not exit.
-            WaitForSingleObject(m_SleepThread, INFINITE);
-            CloseHandle(m_SleepThread);
-            m_SleepThread = INVALID_HANDLE_VALUE;
-
-            EnterCriticalSection(&m_RequestLock);
-        }
-
-        // 
-        // We might have had to leave the CS to wait for the sleep thread.
-        // Double check that the pending request is still NULL.
-        //
-        if (m_PendingRequest == NULL)
-        {
-            // Save the request.
-            m_PendingRequest = FxRequest;
-
-            // Mark the request as cancellable.
-            m_PendingRequest->MarkCancelable(this);
-        }
-        else
-        {
-            requestPending = true;
-        }
-
+        m_PendingRequest = FxRequest;
+        m_PendingRequest->MarkCancelable(this);
     } 
     else 
     {
@@ -1694,17 +1655,11 @@ CBiometricDevice::OnCaptureData(
     //
 
     //
-    // Create thread to sleep 5 seconds before completing the request.
+    // The trustlet exchange above already ran to completion, so finish
+    // the request here. Status semantics travel in the payload; the
+    // request itself completes successfully.
     //
-    m_SleepParams.SleepValue = 5;
-    m_SleepParams.Hr = S_OK;
-    m_SleepParams.Information = captureData->PayloadSize;
-    m_SleepThread = CreateThread(NULL,                   // default security attributes
-                                 0,                      // use default stack size  
-                                 CaptureSleepThread,     // thread function name
-                                 this,                   // argument to thread function 
-                                 0,                      // use default creation flags 
-                                 NULL);                  // returns the thread identifier 
+    CompletePendingRequest(S_OK, captureData->PayloadSize);
 }
 
 
