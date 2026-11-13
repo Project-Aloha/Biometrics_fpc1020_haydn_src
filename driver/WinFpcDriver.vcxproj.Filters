@@ -21,12 +21,12 @@
   <ItemGroup>
   </ItemGroup>
   <ItemGroup>
-    <Inf Include="WudfBioUsbSample.inx">
+    <Inf Include="WinFpcDriver.inx">
       <Filter>Driver Files</Filter>
     </Inf>
   </ItemGroup>
   <ItemGroup>
-    <ResourceCompile Include="BioUsbSample.rc">
+    <ResourceCompile Include="WinFpcDriver.rc">
       <Filter>Resource Files</Filter>
     </ResourceCompile>
   </ItemGroup>

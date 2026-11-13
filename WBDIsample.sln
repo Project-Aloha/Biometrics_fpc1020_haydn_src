@@ -2,7 +2,7 @@
 # Visual Studio Version 17
 VisualStudioVersion = 17.0.31903.59
 MinimumVisualStudioVersion = 10.0.40219.1
-Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "WudfBioUsbSample", "driver\WudfBioUsbSample.vcxproj", "{474A1976-0414-48E7-9F2B-4FDED5BA700C}"
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "WinFpcDriver", "driver\WinFpcDriver.vcxproj", "{474A1976-0414-48E7-9F2B-4FDED5BA700C}"
 EndProject
 Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "EngineAdapter", "adapters\engine_adapter\EngineAdapter.vcxproj", "{22EED378-7FE9-4946-A653-05BB1EE20717}"
 EndProject

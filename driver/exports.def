@@ -1,4 +1,4 @@
-LIBRARY WudfBioUsbSample
+LIBRARY WinFpcDriver
 
 EXPORTS
     DriverEntry

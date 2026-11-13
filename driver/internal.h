@@ -78,12 +78,12 @@ Environment:
 //
 // Define the tracing flags.
 //
-// Tracing GUID defined in BioUsbSample.ctl - 864936A6-DB79-451e-B764-E720D61A9361
+// Tracing GUID defined in WinFpcDriver.ctl - 864936A6-DB79-451e-B764-E720D61A9361
 //
 
 #define WPP_CONTROL_GUIDS                                                   \
     WPP_DEFINE_CONTROL_GUID(                                                \
-        WudfBioUsbSampleTraceGuid, (864936A6,DB79,451e,B764,E720D61A9361),     \
+        WinFpcDriverTraceGuid, (864936A6,DB79,451e,B764,E720D61A9361),     \
                                                                             \
         WPP_DEFINE_BIT(MYDRIVER_ALL_INFO)                                   \
         WPP_DEFINE_BIT(BIOMETRIC_TRACE_DRIVER)                              \

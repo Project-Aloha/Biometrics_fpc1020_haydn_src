@@ -5,7 +5,7 @@
 //
 // Copyright (c) Microsoft Corporation. All rights reserved
 //
-// BioUsbSample.rc
+// WinFpcDriver.rc
 //
 
 
@@ -20,7 +20,7 @@
 #define VER_FILETYPE                VFT_DLL
 #define VER_FILESUBTYPE             VFT_UNKNOWN
 #define VER_FILEDESCRIPTION_STR     "WUDF: Biometric Sample"
-#define VER_INTERNALNAME_STR        "WudfBioUsbSample"
-#define VER_ORIGINALFILENAME_STR    "WudfBioUsbSample.dll"
+#define VER_INTERNALNAME_STR        "WinFpcDriver"
+#define VER_ORIGINALFILENAME_STR    "WinFpcDriver.dll"
 
 #include "common.ver"

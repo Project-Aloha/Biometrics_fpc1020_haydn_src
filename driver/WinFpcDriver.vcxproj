@@ -115,46 +115,46 @@
       <PreprocessorDefinitions>UMDF_USING_NTSTATUS=1;_WIN32_WINNT=0x0A00;WINVER=0x0A00;NTDDI_VERSION=0x0A00000B;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <AdditionalIncludeDirectories>D:\Windows Kits\10\Include\wdf\umdf\2.25;D:\Windows Kits\10\Include\10.0.26100.0\um;D:\Windows Kits\10\Include\10.0.26100.0\shared;D:\Windows Kits\10\Include\10.0.26100.0\ucrt;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
     </ClCompile>
-    <Inf Include="WudfBioUsbSample.inx">
+    <Inf Include="WinFpcDriver.inx">
       <Architecture>$(InfArch)</Architecture>
       <SpecifyArchitecture>true</SpecifyArchitecture>
-      <CopyOutput>.\$(IntDir)\WudfBioUsbSample.inf</CopyOutput>
+      <CopyOutput>.\$(IntDir)\WinFpcDriver.inf</CopyOutput>
     </Inf>
-    <OtherWpp Include="BioUsbSample.rc">
+    <OtherWpp Include="WinFpcDriver.rc">
     </OtherWpp>
   </ItemGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
-    <TargetName>WudfBioUsbSample</TargetName>
+    <TargetName>WinFpcDriver</TargetName>
     <WIN32_WINNT_VERSION>0x0A00</WIN32_WINNT_VERSION>
     <NTDDI_VERSION>0x0A000000</NTDDI_VERSION>
     <UseOfAtl>Dynamic</UseOfAtl>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|ARM64'">
-    <TargetName>WudfBioUsbSample</TargetName>
+    <TargetName>WinFpcDriver</TargetName>
     <WIN32_WINNT_VERSION>0x0A00</WIN32_WINNT_VERSION>
     <NTDDI_VERSION>0x0A000000</NTDDI_VERSION>
     <UseOfAtl>Dynamic</UseOfAtl>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
-    <TargetName>WudfBioUsbSample</TargetName>
+    <TargetName>WinFpcDriver</TargetName>
     <WIN32_WINNT_VERSION>0x0A00</WIN32_WINNT_VERSION>
     <NTDDI_VERSION>0x0A000000</NTDDI_VERSION>
     <UseOfAtl>Dynamic</UseOfAtl>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|ARM64'">
-    <TargetName>WudfBioUsbSample</TargetName>
+    <TargetName>WinFpcDriver</TargetName>
     <WIN32_WINNT_VERSION>0x0A00</WIN32_WINNT_VERSION>
     <NTDDI_VERSION>0x0A000000</NTDDI_VERSION>
     <UseOfAtl>Dynamic</UseOfAtl>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|Win32'">
-    <TargetName>WudfBioUsbSample</TargetName>
+    <TargetName>WinFpcDriver</TargetName>
     <WIN32_WINNT_VERSION>0x0A00</WIN32_WINNT_VERSION>
     <NTDDI_VERSION>0x0A000000</NTDDI_VERSION>
     <UseOfAtl>Dynamic</UseOfAtl>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">
-    <TargetName>WudfBioUsbSample</TargetName>
+    <TargetName>WinFpcDriver</TargetName>
     <WIN32_WINNT_VERSION>0x0A00</WIN32_WINNT_VERSION>
     <NTDDI_VERSION>0x0A000000</NTDDI_VERSION>
     <UseOfAtl>Dynamic</UseOfAtl>
@@ -388,7 +388,7 @@
     </DriverSign>
   </ItemDefinitionGroup>
   <ItemGroup>
-    <ResourceCompile Include="BioUsbSample.rc" />
+    <ResourceCompile Include="WinFpcDriver.rc" />
   </ItemGroup>
   <ItemGroup>
     <Inf Exclude="@(Inf)" Include="*.inf" />
