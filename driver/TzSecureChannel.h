@@ -15,13 +15,13 @@
 //     stock Windows display driver opens a crypto trustlet and by diffing
 //     against the Android QSEECom flow used by the stock fingerprint HAL:
 //
-//       - one ioctl loads an app image from a file and returns a session
-//         id (buffered ioctl);
-//       - one ioctl carries a command to a loaded session; the buffer is
-//         [3 x u32 control words][app payload...] and the driver walks
-//         the app payload through the offset/length control words
-//         (unbuffered ioctl, so buffers must stay valid for the call);
-//       - one ioctl tears the session down.
+//       - the platform TrEE stack loads registered secure services at
+//         boot; drivers resolve the running instance by registration
+//         name and get back a session id (buffered ioctl);
+//       - one ioctl carries a command to a resolved session; the buffer
+//         is [3 x u32 control words][app payload...] and the driver
+//         walks the app payload through the offset/length control words
+//         (unbuffered ioctl, so buffers must stay valid for the call).
 //
 //     Everything here is expressed from scratch for the WinFPC port; only
 //     the numeric contract (device type, function codes, on-wire layout)
@@ -45,10 +45,8 @@
 //
 #define TZ_SCM_DEVICE_CATEGORY   50001L
 
-#define TZ_IOCTL_APP_LOAD \
+#define TZ_IOCTL_APP_RESOLVE \
     CTL_CODE(TZ_SCM_DEVICE_CATEGORY, 0x1017, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define TZ_IOCTL_APP_UNLOAD \
-    CTL_CODE(TZ_SCM_DEVICE_CATEGORY, 0x1018, METHOD_BUFFERED, FILE_ANY_ACCESS)
 #define TZ_IOCTL_APP_EXCHANGE \
     CTL_CODE(TZ_SCM_DEVICE_CATEGORY, 0x1019, METHOD_NEITHER,  FILE_ANY_ACCESS)
 
@@ -61,18 +59,18 @@
 #define TZ_EXCHANGE_HEAD    12
 
 //
-// How the load ioctl should source the image.
+// How the resolution ioctl should locate the trustlet. The platform TrEE
+// stack preloads registered secure services at boot, so drivers attach
+// to the running instance by name instead of shipping images.
 //
-#define TZ_LOAD_QUERY_ONLY  0L
-#define TZ_LOAD_IMAGE_BUF   1L
-#define TZ_LOAD_IMAGE_FILE  2L
+#define TZ_LOOKUP_BY_NAME  0L
 
 #pragma pack(push, 1)
 
 //
-// Load request. The name field is the trustlet registration name; when
-// loading from file the wide path occupies the same storage as the
-// buffer descriptor.
+// Trustlet resolution request. The name field is the trustlet
+// registration name; the trailing storage is part of the wire layout
+// even though name lookups leave it empty.
 //
 typedef struct _TZ_APP_LOAD_INPUT {
     UCHAR  Name[TZ_APP_NAME_MAX];
@@ -108,14 +106,6 @@ typedef struct _TZ_EXCHANGE_OUTPUT {
     INT32  Result;
 } TZ_EXCHANGE_OUTPUT, *PTZ_EXCHANGE_OUTPUT;
 
-typedef struct _TZ_APP_UNLOAD_INPUT {
-    UINT32 Session;
-} TZ_APP_UNLOAD_INPUT, *PTZ_APP_UNLOAD_INPUT;
-
-typedef struct _TZ_APP_UNLOAD_OUTPUT {
-    INT32 Result;
-} TZ_APP_UNLOAD_OUTPUT, *PTZ_APP_UNLOAD_OUTPUT;
-
 #pragma pack(pop)
 
 //
@@ -135,14 +125,15 @@ public:
     Connect();
 
     //
-    // Bring a trustlet image into the secure world from an absolute path.
+    // Attach to a trustlet that the platform TrEE stack loaded at boot.
     // Name is the trustlet registration name (for the fingerprint port
     // that is "fingerpr"). Session receives the id used for exchanges.
+    // The trustlet lifecycle belongs to the platform; this channel never
+    // loads or drops images itself.
     //
     HRESULT
-    LoadTrustlet(
+    QueryTrustlet(
         _In_z_ PCSTR Name,
-        _In_z_ PCWSTR ImagePath,
         _Out_ UINT32 *Session
     );
 
@@ -161,12 +152,6 @@ public:
         _In_ ULONG ResponseBytes,
         _Out_opt_ INT32 *TrustletResult
     );
-
-    //
-    // Drop a previously loaded trustlet.
-    //
-    HRESULT
-    UnloadTrustlet(_In_ UINT32 Session);
 
     BOOL
     Connected() const

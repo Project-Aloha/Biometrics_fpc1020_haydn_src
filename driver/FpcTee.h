@@ -66,11 +66,6 @@ public:
     HRESULT Attach(_In_ TzSecureChannel *Channel, _In_ UINT32 Session);
 
     //
-    // Session the protocol layer currently rides on (0 when detached).
-    //
-    UINT32 SessionId() const { return m_Session; }
-
-    //
     // Core bring-up / teardown.
     //
     HRESULT SensorInit();

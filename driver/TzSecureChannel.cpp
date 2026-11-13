@@ -134,13 +134,12 @@ TzSecureChannel::Connect()
 }
 
 HRESULT
-TzSecureChannel::LoadTrustlet(
+TzSecureChannel::QueryTrustlet(
     _In_z_ PCSTR Name,
-    _In_z_ PCWSTR ImagePath,
     _Out_ UINT32 *Session
     )
 {
-    if (!Connected() || Name == NULL || ImagePath == NULL || Session == NULL) {
+    if (!Connected() || Name == NULL || Session == NULL) {
         return E_INVALIDARG;
     }
 
@@ -156,23 +155,18 @@ TzSecureChannel::LoadTrustlet(
     if (FAILED(hr)) {
         return hr;
     }
-
-    hr = StringCchCopyW(request.U.Path, ARRAYSIZE(request.U.Path), ImagePath);
-    if (FAILED(hr)) {
-        return hr;
-    }
-    request.Source = TZ_LOAD_IMAGE_FILE;
+    request.Source = TZ_LOOKUP_BY_NAME;
 
     DWORD done = 0;
     if (!DeviceIoControl(m_Handle,
-                         TZ_IOCTL_APP_LOAD,
+                         TZ_IOCTL_APP_RESOLVE,
                          &request, sizeof(request),
                          &reply, sizeof(reply),
                          &done, NULL)) {
         hr = HRESULT_FROM_WIN32(GetLastError());
         TraceEvents(TRACE_LEVEL_ERROR,
                     BIOMETRIC_TRACE_DEVICE,
-                    "%!FUNC! trustlet load failed %!hresult!",
+                    "%!FUNC! trustlet lookup failed %!hresult!",
                     hr);
         return hr;
     }
@@ -180,7 +174,7 @@ TzSecureChannel::LoadTrustlet(
     if (done < sizeof(reply) || reply.Result < 0) {
         TraceEvents(TRACE_LEVEL_ERROR,
                     BIOMETRIC_TRACE_DEVICE,
-                    "%!FUNC! trustlet load rejected, tz result %d",
+                    "%!FUNC! trustlet not running, tz result %d",
                     reply.Result);
         return E_FAIL;
     }
@@ -240,33 +234,6 @@ TzSecureChannel::Exchange(
         *TrustletResult = result->Result;
     }
     if (done < sizeof(*result)) {
-        return E_FAIL;
-    }
-    return S_OK;
-}
-
-HRESULT
-TzSecureChannel::UnloadTrustlet(_In_ UINT32 Session)
-{
-    if (!Connected()) {
-        return E_INVALIDARG;
-    }
-
-    TZ_APP_UNLOAD_INPUT request;
-    TZ_APP_UNLOAD_OUTPUT reply;
-
-    request.Session = Session;
-    RtlZeroMemory(&reply, sizeof(reply));
-
-    DWORD done = 0;
-    if (!DeviceIoControl(m_Handle,
-                         TZ_IOCTL_APP_UNLOAD,
-                         &request, sizeof(request),
-                         &reply, sizeof(reply),
-                         &done, NULL)) {
-        return HRESULT_FROM_WIN32(GetLastError());
-    }
-    if (done < sizeof(reply) || reply.Result < 0) {
         return E_FAIL;
     }
     return S_OK;

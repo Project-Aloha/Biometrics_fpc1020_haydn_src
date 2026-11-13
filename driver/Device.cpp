@@ -24,12 +24,6 @@ Environment:
 #include "internal.h"
 #include "device.tmh"
 
-//
-// WinFPC: path helpers for locating the staged trustlet images.
-//
-#include <string.h>
-#include <strsafe.h>
-
 #pragma warning(disable : 4189)
 
 DWORD WINAPI
@@ -1019,61 +1013,29 @@ CBiometricDevice::GetIoRequestParams(
 }
 
 //
-// Locate the directory this driver package runs from. The trustlet image
-// ships next to the driver binary, so deriving the path from our own
-// module works regardless of which DriverStore folder Windows picked.
+// Registration names of the fingerprint trustlets the platform TrEE
+// stack can preload. The Windows tree registration uses fingerpr; the
+// same vendor image set also carries fpccet, which the Android HAL
+// starts on this board. Try both so either registration works.
 //
-extern "C" IMAGE_DOS_HEADER __ImageBase;
-
-static
-BOOLEAN
-GetPackageDirectory(
-    _Out_writes_(PathChars) PWSTR Path,
-    _In_ ULONG PathChars
-    )
-{
-    WCHAR modulePath[MAX_PATH];
-
-    if (GetModuleFileNameW((HMODULE)&__ImageBase,
-                           modulePath,
-                           ARRAYSIZE(modulePath)) == 0) {
-        return FALSE;
-    }
-
-    PWSTR lastSlash = wcsrchr(modulePath, L'\\');
-    if (lastSlash == NULL) {
-        return FALSE;
-    }
-    *lastSlash = L'\0';
-
-    return SUCCEEDED(StringCchCopyW(Path, PathChars, modulePath));
-}
+static const PCSTR TrustletNames[] = {
+    "fingerpr",
+    "fpccet",
+};
 
 HRESULT
 CBiometricDevice::ConnectTrustzone(
     VOID
     )
 {
-    //
-    // Trustlet candidates, in preference order. The Android HAL on this
-    // board starts the fpccet image; the Windows tree extension INF
-    // registers fingerpr. Both ship in the driver package, so try each
-    // until the secure world accepts a load.
-    //
-    struct {
-        PCSTR  Name;
-        PCWSTR File;
-    } const candidates[2] = {
-        { "fingerpr", L"fingerpr.mbn" },
-        { "fpccet",   L"fpccet.mbn"   },
-    };
-
     HRESULT hr;
-    WCHAR imageDir[MAX_PATH];
+    UINT32 session = 0;
 
-    if (!GetPackageDirectory(imageDir, ARRAYSIZE(imageDir))) {
-        return E_FAIL;
-    }
+    //
+    // The trustlet is platform property: the TrEE extension registers it
+    // and the platform loads it at boot. All the driver does is resolve
+    // the running instance and bring its sensor path up.
+    //
 
     hr = m_SecureChannel.Connect();
     if (FAILED(hr)) {
@@ -1084,27 +1046,13 @@ CBiometricDevice::ConnectTrustzone(
         return hr;
     }
 
-    UINT32 session = 0;
-
-    for (int i = 0; i < ARRAYSIZE(candidates); i++) {
-
-        WCHAR imagePath[MAX_PATH + 32];
-
-        if (FAILED(StringCchCopyW(imagePath, ARRAYSIZE(imagePath), imageDir)) ||
-            FAILED(StringCchCatW(imagePath, ARRAYSIZE(imagePath), L"\\"))   ||
-            FAILED(StringCchCatW(imagePath, ARRAYSIZE(imagePath), candidates[i].File))) {
-            return E_FAIL;
-        }
-
-        TraceEvents(TRACE_LEVEL_INFORMATION,
-                    BIOMETRIC_TRACE_DEVICE,
-                    "%!FUNC! loading trustlet %S (%S)",
-                    candidates[i].File, imagePath);
-
-        hr = m_SecureChannel.LoadTrustlet(candidates[i].Name,
-                                          imagePath,
-                                          &session);
+    for (int i = 0; i < ARRAYSIZE(TrustletNames); i++) {
+        hr = m_SecureChannel.QueryTrustlet(TrustletNames[i], &session);
         if (SUCCEEDED(hr)) {
+            TraceEvents(TRACE_LEVEL_INFORMATION,
+                        BIOMETRIC_TRACE_DEVICE,
+                        "%!FUNC! attached to trustlet %s",
+                        TrustletNames[i]);
             break;
         }
     }
@@ -1112,14 +1060,13 @@ CBiometricDevice::ConnectTrustzone(
     if (FAILED(hr)) {
         TraceEvents(TRACE_LEVEL_ERROR,
                     BIOMETRIC_TRACE_DEVICE,
-                    "%!FUNC! no trustlet image accepted %!hresult!",
+                    "%!FUNC! no fingerprint trustlet running %!hresult!",
                     hr);
         return hr;
     }
 
     hr = m_FpcTee.Attach(&m_SecureChannel, session);
     if (FAILED(hr)) {
-        m_SecureChannel.UnloadTrustlet(session);
         return hr;
     }
 
@@ -1135,7 +1082,6 @@ CBiometricDevice::ConnectTrustzone(
                     "%!FUNC! trustlet sensor init failed %!hresult!",
                     hr);
         m_FpcTee.Attach(NULL, 0);
-        m_SecureChannel.UnloadTrustlet(session);
         return hr;
     }
 
@@ -1147,7 +1093,6 @@ CBiometricDevice::ConnectTrustzone(
                     hr);
         m_FpcTee.SensorRelease();
         m_FpcTee.Attach(NULL, 0);
-        m_SecureChannel.UnloadTrustlet(session);
         return hr;
     }
 
@@ -1165,14 +1110,11 @@ CBiometricDevice::DisconnectTrustzone(
     }
 
     //
-    // Park the sensor, detach the protocol layer, then drop the trustlet
-    // session. Best effort only - the session goes away with the device
-    // regardless.
+    // Park the sensor path and drop the protocol binding. The trustlet
+    // itself stays loaded; its lifecycle belongs to the platform.
     //
-    UINT32 session = m_FpcTee.SessionId();
     m_FpcTee.SensorRelease();
     m_FpcTee.Attach(NULL, 0);
-    m_SecureChannel.UnloadTrustlet(session);
     m_TzReady = FALSE;
 }
 
