@@ -20,12 +20,35 @@ platform secure-channel driver (in-box, ACPI QCOM05DD)
 fingerpr trustlet ── SPI, matcher, template store all inside TZ
    ▲
 TrEE extension (tree-ext/) registers + loads the trustlet at boot
+
+EngineAdapter.dll (adapters/engine_adapter)
+   │  vendor IOCTLs over the WBDI sensor handle
+   ▼
+On-device enroll / identify flows through the same driver
 ```
 
 The trustlet image is platform property: it ships with the TrEE
 extension package and is loaded at boot. The WBDI driver never loads or
 unloads it — it resolves the running instance by registration name and
 exchanges frames with it.
+
+## ACPI resource and power flow
+
+FPS1 declares `GpioInt` (finger-down, GPIO 38) and `GpioIo` (reset,
+GPIO 39) in `_CRS`, plus a PEP-F package that votes the sensor rail
+(L3C, 3.3 V) and sequences the reset pin per device power state.
+
+- `OnPrepareHardware` (IPnpCallbackHardware2) walks the translated
+  resource list, proves the interrupt arrived, and fails device start
+  loudly when the board description is broken.
+- `OnD0Entry` / `OnD0Exit` (IPnpCallback) bracket the powered window:
+  once the PEP has applied the D0 sequence the driver attaches to the
+  trustlet and brings its sensor path up; before the rail drops the
+  session is parked again.
+- The finger-down interrupt is declared wake-capable; the capture flow
+  parks inside the synchronous trustlet exchange rather than an ISR
+  (UMDF v1 has no interrupt delivery), so the GPIO line only needs to
+  wake the SoC.
 
 Board facts the port is pinned to (from the device tree and the stock
 kernel driver):
@@ -44,7 +67,8 @@ kernel driver):
 | `driver/` | WBDI driver (Microsoft sample chassis + WinFPC sensor bring-up) |
 | `driver/TzSecureChannel.*` | secure-channel session helper (resolve/exchange) |
 | `driver/FpcTee.*` | fingerpr command layer: sensor init, capture, enroll, identify |
-| `adapters/` | WinBio sensor/engine/storage adapter skeletons (stock sample) |
+| `driver/inc/FpcVendor.h` | vendor IOCTL contract shared with the engine adapter |
+| `adapters/` | WinBio adapters: engine (WinFPC), sensor/storage (built-in) |
 | `tree-ext/` | TrEE extension INF: delivers + registers the fingerpr secure service |
 | `acpi/` *(untracked)* | board ASL: FPS1 device + PEP-F power resources |
 | `tools/` *(untracked)* | vendor-image utilities (mdt+b merger, INF packager) |
