@@ -22,3 +22,6 @@ build/
 
 # Installable driver package (tools/mkpkg.py)
 /out/
+
+# Local test-signing certificate
+driver/certs/

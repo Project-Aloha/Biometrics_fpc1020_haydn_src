@@ -87,6 +87,13 @@ after-build step — no manual scripts to run:
 | `out/WinFpcDriver/WinFpcDriver.pdb` | driver symbols |
 | `out/WinFpcDriver/EngineAdapter.dll` | WinBio engine adapter |
 | `out/WinFpcDriver/EngineAdapter.pdb` | adapter symbols |
+| `out/WinFpcDriver/winfpcdriver.cat` | package catalog (test-signed) |
+
+The packager also generates and signs the catalog: `mkpkg.ps1` runs
+inf2cat (`10_RS4_ARM64`) over the staged files and signs the result
+with `driver/certs/winfpc-test.pfx` when present (the pfx is local,
+not tracked). Deploy the matching certificate to the target machine -
+or enable test signing - before installing.
 
 Debug builds stage the same set into `out/WinFpcDriver-Debug`. The
 packager tolerates partially built trees (missing artifacts are
