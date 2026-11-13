@@ -76,14 +76,22 @@ kernel driver):
 
 ## Installable driver package
 
-`tools/mkpkg.py` assembles `out/WinFpcDriver/` after a `Release|ARM64`
-build:
+Building the solution (Release|ARM64) assembles the complete package
+through `driver/mkpkg.ps1`, hooked into both projects as an
+after-build step — no manual scripts to run:
 
 | File | Role |
 |---|---|
-| `WinFpcDriver.inf` | rendered from the INX (ARM64) |
-| `WinFpcDriver.dll` | UMDF driver |
-| `EngineAdapter.dll` | WinBio engine adapter (match-on-device flows) |
+| `out/WinFpcDriver/WinFpcDriver.inf` | rendered from the INX (ARM64) |
+| `out/WinFpcDriver/WinFpcDriver.dll` | UMDF driver |
+| `out/WinFpcDriver/WinFpcDriver.pdb` | driver symbols |
+| `out/WinFpcDriver/EngineAdapter.dll` | WinBio engine adapter |
+| `out/WinFpcDriver/EngineAdapter.pdb` | adapter symbols |
+
+Debug builds stage the same set into `out/WinFpcDriver-Debug`. The
+packager tolerates partially built trees (missing artifacts are
+skipped), so the package completes whichever project builds last; the
+solution wires EngineAdapter after the driver for deterministic runs.
 
 The INF has no catalog yet: test-sign the driver (or run with signature
 enforcement off) before `pnputil /add-driver ... /install`. Install the

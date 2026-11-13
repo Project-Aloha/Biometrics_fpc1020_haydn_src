@@ -403,4 +403,7 @@
     <ClInclude Exclude="@(ClInclude)" Include="*.h;*.hpp;*.hxx;*.hm;*.inl;*.xsd" />
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="WinFpcPackage" AfterTargets="Build" Condition="'$(Platform)'=='ARM64'">
+    <Exec Command="powershell -NoProfile -ExecutionPolicy Bypass -File &quot;$(MSBuildProjectDirectory)\mkpkg.ps1&quot; -Configuration $(Configuration)" />
+  </Target>
 </Project>
