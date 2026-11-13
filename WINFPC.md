@@ -13,12 +13,19 @@ WinBio service
    ▼
 WudfBioUsbSample.dll  ── this repo's driver/
    │  FpcTee          {group, sub} command framing
-   │  TzSecureChannel load / exchange / unload ioctls
+   │  TzSecureChannel resolve / exchange ioctls
    ▼
 platform secure-channel driver (in-box, ACPI QCOM05DD)
    ▼
 fingerpr trustlet ── SPI, matcher, template store all inside TZ
+   ▲
+TrEE extension (tree-ext/) registers + loads the trustlet at boot
 ```
+
+The trustlet image is platform property: it ships with the TrEE
+extension package and is loaded at boot. The WBDI driver never loads or
+unloads it — it resolves the running instance by registration name and
+exchanges frames with it.
 
 Board facts the port is pinned to (from the device tree and the stock
 kernel driver):
@@ -35,10 +42,10 @@ kernel driver):
 | Path | Contents |
 |---|---|
 | `driver/` | WBDI driver (Microsoft sample chassis + WinFPC sensor bring-up) |
-| `driver/TzSecureChannel.*` | secure-channel session helper (load/exchange/unload) |
+| `driver/TzSecureChannel.*` | secure-channel session helper (resolve/exchange) |
 | `driver/FpcTee.*` | fingerpr command layer: sensor init, capture, enroll, identify |
 | `adapters/` | WinBio sensor/engine/storage adapter skeletons (stock sample) |
-| `tree-ext/` | TrEE extension INF registering the fingerpr secure service |
+| `tree-ext/` | TrEE extension INF: delivers + registers the fingerpr secure service |
 | `acpi/` *(untracked)* | board ASL: FPS1 device + PEP-F power resources |
 | `tools/` *(untracked)* | vendor-image utilities (mdt+b merger, INF packager) |
 | `ta-out/` *(untracked)* | merged trustlet images staged from the vendor set |
@@ -51,8 +58,8 @@ kernel driver):
 2. **Device appears** — flash the ACPI additions; FPS1 should show up
    under the Biometric class with a driver-less badge until step 3.
 3. **Driver binds** — build `Release|ARM64`, install the driver package
-   (trustlet images must sit next to the driver binary; the INF stages
-   them automatically) and confirm a WinBio biometric unit appears.
+   and confirm a WinBio biometric unit appears; the driver must resolve
+   the boot-loaded trustlet by name (step 1 has to be in place).
 4. **Capture round trip** — exercise `IOCTL_BIOMETRIC_CAPTURE_DATA`;
    the driver performs a blocking exchange with the trustlet.
 5. **Enroll/identify** — route the bio commands through the engine
