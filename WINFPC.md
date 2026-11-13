@@ -1,0 +1,71 @@
+# WinFPC — FPC1020 fingerprint port for Xiaomi haydn / K40 Pro (SM8350)
+
+Windows port of the FPC1020 touch fingerprint sensor found on Redmi K40
+Pro (codename *haydn*). The sensor is physically wired to a Trust
+Zone-owned SPI controller, so HLOS software never talks to the sensor
+directly — everything goes through the *fingerpr* trustlet.
+
+## How it fits together
+
+```
+WinBio service
+   │  WBDI IOCTLs (sample chassis, UMDF v1)
+   ▼
+WudfBioUsbSample.dll  ── this repo's driver/
+   │  FpcTee          {group, sub} command framing
+   │  TzSecureChannel load / exchange / unload ioctls
+   ▼
+platform secure-channel driver (in-box, ACPI QCOM05DD)
+   ▼
+fingerpr trustlet ── SPI, matcher, template store all inside TZ
+```
+
+Board facts the port is pinned to (from the device tree and the stock
+kernel driver):
+
+| Signal | Value |
+|---|---|
+| Finger-down IRQ | TLMM GPIO 38, rising edge |
+| Sensor reset    | TLMM GPIO 39 |
+| Sensor rail     | L3C, 3.3 V |
+| Reset timing    | high ≥100 µs → low 5 ms → high 5 ms |
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| `driver/` | WBDI driver (Microsoft sample chassis + WinFPC sensor bring-up) |
+| `driver/TzSecureChannel.*` | secure-channel session helper (load/exchange/unload) |
+| `driver/FpcTee.*` | fingerpr command layer: sensor init, capture, enroll, identify |
+| `adapters/` | WinBio sensor/engine/storage adapter skeletons (stock sample) |
+| `tree-ext/` | TrEE extension INF registering the fingerpr secure service |
+| `acpi/` *(untracked)* | board ASL: FPS1 device + PEP-F power resources |
+| `tools/` *(untracked)* | vendor-image utilities (mdt+b merger, INF packager) |
+| `ta-out/` *(untracked)* | merged trustlet images staged from the vendor set |
+
+## Bring-up order
+
+1. **TA loads** — install `tree-ext/out` package; confirm the platform
+   TrEE stack accepts `fingerpr.mbn` (biggest risk item: signature and
+   runtime compatibility are only provable on the phone).
+2. **Device appears** — flash the ACPI additions; FPS1 should show up
+   under the Biometric class with a driver-less badge until step 3.
+3. **Driver binds** — build `Release|ARM64`, install the driver package
+   (trustlet images must sit next to the driver binary; the INF stages
+   them automatically) and confirm a WinBio biometric unit appears.
+4. **Capture round trip** — exercise `IOCTL_BIOMETRIC_CAPTURE_DATA`;
+   the driver performs a blocking exchange with the trustlet.
+5. **Enroll/identify** — route the bio commands through the engine
+   adapter (the stock engine skeleton needs a real implementation).
+
+## Known open risks
+
+- The secure-channel driver may restrict its device interface to
+  privileged callers; the UMDF host's access is unverified.
+- The exchange ioctl is unbuffered; UMDF buffer marshalling for that
+  method is unverified on device.
+- The capture flow assumes the trustlet parks inside the exchange until
+  a finger event, which replaces the kernel GPIO wait the Android HAL
+  uses. If the trustlet returns immediately instead, the driver needs a
+  GPIO/interrupt path (PEP wake + UMDF interrupt) before capture works.
+- The engine/storage adapters are still the non-functional skeletons.
