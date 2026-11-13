@@ -73,12 +73,18 @@ fpccet.mbn
 ; service slot gets the fingerprint trustlet; it becomes loadable once
 ; the RPMB and Trusted Apps platform services are up.
 ;
+; The boot-loaded trustlet is fpccet: the stock Android HAL on this
+; board starts that image (QSEECom_start_app ... "fpccet") and the
+; WinFPC driver speaks the command protocol reverse engineered from
+; that exact pairing. fingerpr.mbn ships alongside as an unregistered
+; spare - switching the service to it later only needs the AppName and
+; FileName values below flipped, no repackaging.
 [FpcTreeExt_8350_SecureServiceReg]
 HKR, %BiometricService.RegKey%, Enabled,        %REG_DWORD%,    1
 HKR, %BiometricService.RegKey%, SecureApp,      %REG_DWORD%,    1
 HKR, %BiometricService.RegKey%, LoadApp,        %REG_DWORD%,    1
-HKR, %BiometricService.RegKey%, AppName,        %REG_SZ%,       "fingerpr"
-HKR, %BiometricService.RegKey%, FileName,       %REG_SZ%,       "%13%\fingerpr.mbn"
+HKR, %BiometricService.RegKey%, AppName,        %REG_SZ%,       "fpccet"
+HKR, %BiometricService.RegKey%, FileName,       %REG_SZ%,       "%13%\fpccet.mbn"
 HKR, %BiometricService.RegKey%, MajorVersion,   %REG_DWORD%,    1
 HKR, %BiometricService.RegKey%, MinorVersion,   %REG_DWORD%,    0
 HKR, %BiometricService.RegKey%, OSDependencies, %REG_MULTI_SZ%, %RpmbOsService%, %TzAppsOsService%

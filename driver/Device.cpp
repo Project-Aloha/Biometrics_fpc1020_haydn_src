@@ -28,8 +28,8 @@ Environment:
 //
 
 const PCSTR FpcTrustletNames[] = {
-    "fingerpr",
     "fpccet",
+    "fingerpr",
 };
 const ULONG FpcTrustletNameCount = ARRAYSIZE(FpcTrustletNames);
 
