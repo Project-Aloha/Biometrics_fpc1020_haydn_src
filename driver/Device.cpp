@@ -24,6 +24,11 @@ Environment:
 #include "internal.h"
 #include "device.tmh"
 
+//
+// WinFPC: vendor command definitions shared with the engine adapter.
+//
+#include "FpcVendor.h"
+
 HRESULT
 CBiometricDevice::CreateInstanceAndInitialize(
     _In_ IWDFDriver *FxDriver,
@@ -238,60 +243,206 @@ CBiometricDevice::Configure(
 
 HRESULT
 CBiometricDevice::OnPrepareHardware(
-    _In_ IWDFDevice * /* FxDevice */
+    _In_ IWDFDevice3 * /* FxDevice */,
+    _In_ WDF_CM_RESOURCE_LIST ResourcesTranslated,
+    _In_ WDF_CM_RESOURCE_LIST /* ResourcesRaw */
     )
 /*++
 
 Routine Description:
 
-    This routine is invoked to ready the driver
-    to talk to hardware.
+    Resource-aware device preparation.
 
-    WinFPC: the sensor itself is owned by the secure world; the HLOS side
-    of the device is the secure-channel session. Bring-up therefore loads
-    the fingerprint trustlet and initializes its sensor path instead of
-    enumerating USB pipes.
+    WinFPC: the ACPI _CRS of FPS1 declares the finger-down GPIO
+    interrupt and the reset-pin connection. Claiming them here proves
+    the board description is live; the actual power-on sequencing
+    (sensor rail vote + reset toggling) runs through the PEP-F package
+    when the device enters D0.
 
 Arguments:
 
-    FxDevice  : Pointer to the WDF device interface
+    FxDevice             : framework device
+    ResourcesTranslated  : translated resource list from the _CRS
+    ResourcesRaw         : raw resource list
 
 Return Value:
 
-    HRESULT 
+    HRESULT
 
 --*/
 {
-    HRESULT hr = S_OK;
+    HRESULT hr;
 
     //
-    // Load the fingerprint trustlet and wake the sensor path inside it.
+    // Fail loudly when the ACPI description does not hand us the
+    // finger-down interrupt - the port cannot work without it.
     //
 
-    hr = ConnectTrustzone();
+    hr = ValidateBoardResources(ResourcesTranslated);
+    if (FAILED(hr)) {
+        TraceEvents(TRACE_LEVEL_ERROR,
+                    BIOMETRIC_TRACE_DEVICE,
+                    "%!FUNC! board resources missing or unusable %!hresult!",
+                    hr);
+        return hr;
+    }
+
+    //
+    // We have non-power managed queues so we Stop them in OnReleaseHardware
+    // and start them in OnPrepareHardware. Trustlet bring-up happens later,
+    // in OnD0Entry, once the PEP has applied power.
+    //
+
+    m_IoQueue->Start();
+
+    return S_OK;
+}
+
+HRESULT
+CBiometricDevice::ValidateBoardResources(
+    _In_ PCM_RESOURCE_LIST ResourcesTranslated
+    )
+{
+    ULONG interruptCount = 0;
+    ULONG gpioConnections = 0;
+    ULONG otherConnections = 0;
+
+    if (ResourcesTranslated == NULL) {
+        return E_INVALIDARG;
+    }
+
+    for (ULONG list = 0; list < ResourcesTranslated->Count; list++) {
+        const CM_FULL_RESOURCE_DESCRIPTOR *full =
+            &ResourcesTranslated->List[list];
+        const CM_PARTIAL_RESOURCE_DESCRIPTOR *desc =
+            full->PartialResourceList.PartialDescriptors;
+
+        for (ULONG i = 0; i < full->PartialResourceList.Count; i++) {
+            switch (desc[i].Type) {
+
+            case CmResourceTypeInterrupt:
+                interruptCount++;
+                TraceEvents(TRACE_LEVEL_INFORMATION,
+                            BIOMETRIC_TRACE_DEVICE,
+                            "%!FUNC! finger-down interrupt resource (level %u, vector 0x%x)",
+                            desc[i].u.Interrupt.Level,
+                            desc[i].u.Interrupt.Vector);
+                break;
+
+            case CmResourceTypeConnection:
+                //
+                // Class 1 == GPIO controller connections; the reset pin
+                // arrives this way (GpioIo in _CRS).
+                //
+                if (desc[i].u.Connection.Class ==
+                        CM_RESOURCE_CONNECTION_CLASS_GPIO) {
+                    gpioConnections++;
+                } else {
+                    otherConnections++;
+                }
+                break;
+
+            default:
+                break;
+            }
+        }
+    }
+
+    TraceEvents(TRACE_LEVEL_INFORMATION,
+                BIOMETRIC_TRACE_DEVICE,
+                "%!FUNC! resources: %u interrupt(s), %u gpio connection(s), %u other connection(s)",
+                interruptCount, gpioConnections, otherConnections);
+
+    //
+    // The interrupt is the one resource the driver cannot work without;
+    // the reset pin is owned by the PEP sequence but should still be
+    // described.
+    //
+    if (interruptCount == 0) {
+        TraceEvents(TRACE_LEVEL_ERROR,
+                    BIOMETRIC_TRACE_DEVICE,
+                    "%!FUNC! no interrupt in _CRS - finger-down wake path is dead");
+        return HRESULT_FROM_WIN32(ERROR_BAD_CONFIGURATION);
+    }
+    if (gpioConnections == 0) {
+        TraceEvents(TRACE_LEVEL_WARNING,
+                    BIOMETRIC_TRACE_DEVICE,
+                    "%!FUNC! no gpio connection in _CRS - reset pin not described for this device");
+    }
+    return S_OK;
+}
+
+HRESULT
+CBiometricDevice::OnD0Entry(
+    _In_ IWDFDevice * /* FxDevice */,
+    _In_ WDF_POWER_DEVICE_STATE /* PreviousState */
+    )
+/*++
+
+Routine Description:
+
+    D0 entry. The PEP-F power resources tied to FPS1 have applied the
+    sensor rail vote and the reset sequence by the time this callback
+    runs, so the sensor is electrically up - attach to the trustlet and
+    bring its sensor path online.
+
+--*/
+{
+    HRESULT hr = ConnectTrustzone();
 
     if (SUCCEEDED(hr)) {
         TraceEvents(TRACE_LEVEL_INFORMATION,
                     BIOMETRIC_TRACE_DEVICE,
                     "%!FUNC! fingerprint trustlet session established");
     }
-
-    //
-    // We have non-power managed queues so we Stop them in OnReleaseHardware
-    // and start them in OnPrepareHardware
-    //
-
-    if (SUCCEEDED(hr))
-    {
-        m_IoQueue->Start();
-    }
-
     return hr;
 }
 
 HRESULT
-CBiometricDevice::OnReleaseHardware(
+CBiometricDevice::OnD0Exit(
+    _In_ IWDFDevice * /* FxDevice */,
+    _In_ WDF_POWER_DEVICE_STATE /* PreviousState */
+    )
+/*++
+
+Routine Description:
+
+    D0 exit. Park the trustlet session before the PEP drops the sensor
+    rail, so the trustlet never sees the sensor vanish underneath it.
+
+--*/
+{
+    DisconnectTrustzone();
+    return S_OK;
+}
+
+HRESULT
+CBiometricDevice::OnQueryRemove(
     _In_ IWDFDevice * /* FxDevice */
+    )
+{
+    return S_OK;
+}
+
+HRESULT
+CBiometricDevice::OnQueryStop(
+    _In_ IWDFDevice * /* FxDevice */
+    )
+{
+    return S_OK;
+}
+
+VOID
+CBiometricDevice::OnSurpriseRemoval(
+    _In_ IWDFDevice * /* FxDevice */
+    )
+{
+}
+
+HRESULT
+CBiometricDevice::OnReleaseHardware(
+    _In_ IWDFDevice3 * /* FxDevice */,
+    _In_ WDF_CM_RESOURCE_LIST /* ResourcesRaw */
     )
 /*++
 
@@ -1776,7 +1927,185 @@ CBiometricDevice::OnControlUnit(
 
 --*/
 {
-    FxRequest->Complete(E_NOTIMPL);
+    CRequestHelper MyRequest(FxRequest);
+    ULONG controlCode = 0;
+    PUCHAR inputBuffer = NULL;
+    SIZE_T inputBufferSize = 0;
+    PUCHAR outputBuffer = NULL;
+    SIZE_T outputBufferSize = 0;
+
+    GetIoRequestParams(FxRequest,
+                       &controlCode,
+                       &inputBuffer,
+                       &inputBufferSize,
+                       &outputBuffer,
+                       &outputBufferSize);
+
+    if (!m_TzReady) {
+        TraceEvents(TRACE_LEVEL_ERROR,
+                    BIOMETRIC_TRACE_DEVICE,
+                    "%!FUNC! vendor command 0x%x while trustlet is down",
+                    controlCode);
+        MyRequest.SetCompletionHr(HRESULT_FROM_WIN32(ERROR_NOT_READY));
+        return;
+    }
+
+    switch (controlCode) {
+
+    case IOCTL_BFP_GET_SENSOR_INFO: {
+        PBFP_SENSOR_INFO info = (PBFP_SENSOR_INFO)outputBuffer;
+        FPC_SENSOR_INFO taInfo;
+
+        if (outputBuffer == NULL || outputBufferSize < sizeof(BFP_SENSOR_INFO)) {
+            MyRequest.SetCompletionHr(E_INVALIDARG);
+            return;
+        }
+
+        RtlZeroMemory(info, sizeof(*info));
+        info->PayloadSize = sizeof(BFP_SENSOR_INFO);
+        info->MaxEnrollments = 5; // FPC1020 class sensors keep five prints
+
+        if (SUCCEEDED(m_FpcTee.GetSensorInfo(&taInfo, sizeof(taInfo)))) {
+            info->Width = taInfo.Width;
+            info->Height = taInfo.Height;
+        }
+
+        MyRequest.SetInformation(sizeof(BFP_SENSOR_INFO));
+        MyRequest.SetCompletionHr(S_OK);
+        return;
+    }
+
+    case IOCTL_BFP_BEGIN_ENROLL: {
+        PBFP_BEGIN_ENROLL begin = (PBFP_BEGIN_ENROLL)inputBuffer;
+
+        if (inputBuffer == NULL || inputBufferSize < sizeof(BFP_BEGIN_ENROLL)) {
+            MyRequest.SetCompletionHr(E_INVALIDARG);
+            return;
+        }
+
+        UNREFERENCED_PARAMETER(begin);   // subfactor recorded by the engine
+
+        HRESULT tzHr = m_FpcTee.BeginEnrol();
+        if (FAILED(tzHr)) {
+            TraceEvents(TRACE_LEVEL_ERROR,
+                        BIOMETRIC_TRACE_DEVICE,
+                        "%!FUNC! begin enrol failed %!hresult!",
+                        tzHr);
+            MyRequest.SetCompletionHr(tzHr);
+            return;
+        }
+
+        MyRequest.SetCompletionHr(S_OK);
+        return;
+    }
+
+    case IOCTL_BFP_UPDATE_ENROLL: {
+        PBFP_ENROLL_STATUS status = (PBFP_ENROLL_STATUS)outputBuffer;
+        INT32 taStatus = 0;
+        UINT32 remaining = 0;
+
+        if (outputBuffer == NULL || outputBufferSize < sizeof(BFP_ENROLL_STATUS)) {
+            MyRequest.SetCompletionHr(E_INVALIDARG);
+            return;
+        }
+
+        HRESULT tzHr = m_FpcTee.Enrol(&taStatus, &remaining);
+        if (FAILED(tzHr)) {
+            TraceEvents(TRACE_LEVEL_ERROR,
+                        BIOMETRIC_TRACE_DEVICE,
+                        "%!FUNC! enrol step failed %!hresult! status %d",
+                        tzHr, taStatus);
+            MyRequest.SetCompletionHr(tzHr);
+            return;
+        }
+
+        RtlZeroMemory(status, sizeof(*status));
+        status->PayloadSize = sizeof(BFP_ENROLL_STATUS);
+        status->Remaining = remaining;
+
+        MyRequest.SetInformation(sizeof(BFP_ENROLL_STATUS));
+        MyRequest.SetCompletionHr(S_OK);
+        return;
+    }
+
+    case IOCTL_BFP_COMMIT_ENROLL: {
+        PBFP_ENROLL_COMMIT commit = (PBFP_ENROLL_COMMIT)outputBuffer;
+
+        if (outputBuffer == NULL || outputBufferSize < sizeof(BFP_ENROLL_COMMIT)) {
+            MyRequest.SetCompletionHr(E_INVALIDARG);
+            return;
+        }
+
+        RtlZeroMemory(commit, sizeof(*commit));
+        commit->PayloadSize = sizeof(BFP_ENROLL_COMMIT);
+
+        HRESULT tzHr = m_FpcTee.EndEnrol(&commit->TemplateId, &commit->FingerId);
+        if (FAILED(tzHr)) {
+            TraceEvents(TRACE_LEVEL_ERROR,
+                        BIOMETRIC_TRACE_DEVICE,
+                        "%!FUNC! enrol commit failed %!hresult!",
+                        tzHr);
+            MyRequest.SetCompletionHr(tzHr);
+            return;
+        }
+
+        TraceEvents(TRACE_LEVEL_INFORMATION,
+                    BIOMETRIC_TRACE_DEVICE,
+                    "%!FUNC! enrollment committed, template %u finger %u",
+                    commit->TemplateId, commit->FingerId);
+
+        MyRequest.SetInformation(sizeof(BFP_ENROLL_COMMIT));
+        MyRequest.SetCompletionHr(S_OK);
+        return;
+    }
+
+    case IOCTL_BFP_DISCARD_ENROLL:
+        //
+        // Nothing is durable before the commit, so dropping the
+        // collection is a driver-side state reset only.
+        //
+        MyRequest.SetCompletionHr(S_OK);
+        return;
+
+    case IOCTL_BFP_IDENTIFY: {
+        PBFP_IDENTIFY_RESULT result = (PBFP_IDENTIFY_RESULT)outputBuffer;
+        INT32 taStatus = 0;
+
+        if (outputBuffer == NULL || outputBufferSize < sizeof(BFP_IDENTIFY_RESULT)) {
+            MyRequest.SetCompletionHr(E_INVALIDARG);
+            return;
+        }
+
+        RtlZeroMemory(result, sizeof(*result));
+        result->PayloadSize = sizeof(BFP_IDENTIFY_RESULT);
+
+        HRESULT tzHr = m_FpcTee.Identify(&taStatus,
+                                         &result->FingerId,
+                                         &result->TemplateId);
+        if (FAILED(tzHr)) {
+            TraceEvents(TRACE_LEVEL_ERROR,
+                        BIOMETRIC_TRACE_DEVICE,
+                        "%!FUNC! identify failed %!hresult! status %d",
+                        tzHr, taStatus);
+            MyRequest.SetCompletionHr(tzHr);
+            return;
+        }
+
+        result->Matched = (result->FingerId != 0) ? 1 : 0;
+
+        MyRequest.SetInformation(sizeof(BFP_IDENTIFY_RESULT));
+        MyRequest.SetCompletionHr(S_OK);
+        return;
+    }
+
+    default:
+        TraceEvents(TRACE_LEVEL_ERROR,
+                    BIOMETRIC_TRACE_DEVICE,
+                    "%!FUNC! unsupported vendor command 0x%x",
+                    controlCode);
+        MyRequest.SetCompletionHr(HRESULT_FROM_WIN32(ERROR_INVALID_FUNCTION));
+        return;
+    }
 }
 
 

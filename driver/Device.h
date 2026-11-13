@@ -48,14 +48,16 @@ class CBiometricDevice :
     public CComObjectRootEx<CComMultiThreadModel>,
     public IRequestCallbackRequestCompletion,
     public IRequestCallbackCancel,
-    public IPnpCallbackHardware
+    public IPnpCallback,
+    public IPnpCallbackHardware2
 {
 public:
 
     DECLARE_NOT_AGGREGATABLE(CBiometricDevice)
 
     BEGIN_COM_MAP(CBiometricDevice)
-        COM_INTERFACE_ENTRY(IPnpCallbackHardware)
+        COM_INTERFACE_ENTRY(IPnpCallback)
+        COM_INTERFACE_ENTRY(IPnpCallbackHardware2)
         COM_INTERFACE_ENTRY(IRequestCallbackRequestCompletion)
         COM_INTERFACE_ENTRY(IRequestCallbackCancel)
     END_COM_MAP()
@@ -195,6 +197,16 @@ private:
         VOID
         );
 
+    //
+    // Validate the ACPI resource set (_CRS) of FPS1: the finger-down
+    // GPIO interrupt must be present (the reset pin rides the PEP-F
+    // power sequence). Missing resources fail device start loudly.
+    //
+    HRESULT
+    ValidateBoardResources(
+        _In_ PCM_RESOURCE_LIST ResourcesTranslated
+        );
+
     HRESULT
     SetPowerManagement(
         VOID
@@ -250,23 +262,71 @@ public:
 public:
 
     //
-    // IPnpCallbackHardware
+    // IPnpCallbackHardware2 - resource-aware prepare/release. This is
+    // where the ACPI resources from FPS1 (_CRS: the finger-down GPIO
+    // interrupt and the reset pin connection) get claimed and validated.
     //
 
     virtual
     HRESULT
     STDMETHODCALLTYPE
     OnPrepareHardware(
-            _In_ IWDFDevice *FxDevice
+            _In_ IWDFDevice3 *FxDevice,
+            _In_ WDF_CM_RESOURCE_LIST ResourcesTranslated,
+            _In_ WDF_CM_RESOURCE_LIST ResourcesRaw
             );
 
     virtual
     HRESULT
     STDMETHODCALLTYPE
     OnReleaseHardware(
+        _In_ IWDFDevice3 *FxDevice,
+        _In_ WDF_CM_RESOURCE_LIST ResourcesRaw
+        );
+
+    //
+    // IPnpCallback - power state transitions. D0 entry is the point
+    // where the PEP-F power resources for FPS1 (sensor rail vote plus
+    // reset sequencing) have been applied, so the trustlet session is
+    // brought up there; D0 exit parks it before the rail drops.
+    //
+
+    virtual
+    HRESULT
+    STDMETHODCALLTYPE
+    OnD0Entry(
+        _In_ IWDFDevice *FxDevice,
+        _In_ WDF_POWER_DEVICE_STATE PreviousState
+        );
+
+    virtual
+    HRESULT
+    STDMETHODCALLTYPE
+    OnD0Exit(
+        _In_ IWDFDevice *FxDevice,
+        _In_ WDF_POWER_DEVICE_STATE PreviousState
+        );
+
+    virtual
+    HRESULT
+    STDMETHODCALLTYPE
+    OnQueryRemove(
         _In_ IWDFDevice *FxDevice
         );
 
+    virtual
+    HRESULT
+    STDMETHODCALLTYPE
+    OnQueryStop(
+        _In_ IWDFDevice *FxDevice
+        );
+
+    virtual
+    VOID
+    STDMETHODCALLTYPE
+    OnSurpriseRemoval(
+        _In_ IWDFDevice *FxDevice
+        );
 
     //
     // IRequestCallbackRequestCompletion
