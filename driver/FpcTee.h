@@ -80,6 +80,8 @@ class FpcTee
     HRESULT
     BioInit();
     HRESULT
+    InitHardwareAuth();
+    HRESULT
     CheckStatus();
 
     //

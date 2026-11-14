@@ -114,6 +114,42 @@ FpcTee::BioInit()
 }
 
 HRESULT
+FpcTee::InitHardwareAuth()
+{
+    if (!IsAttached())
+    {
+        return E_NOT_VALID_STATE;
+    }
+
+    UCHAR message[0x3c0] = {};
+    ULONG bytes = 0;
+    HRESULT hr = m_Channel->GetHardwareAuthKey(message + 12, sizeof(message) - 12, &bytes);
+    if (SUCCEEDED(hr))
+    {
+        const UINT32 group = 3;
+        const UINT32 sub = 5;
+        CopyMemory(message, &group, sizeof(group));
+        CopyMemory(message + 4, &sub, sizeof(sub));
+        CopyMemory(message + 8, &bytes, sizeof(bytes));
+        INT32 result = FPC_ERROR_IO;
+        hr = m_Channel->ExchangeShared(message, sizeof(message), &result);
+        FpcTraceStatus("HardwareAuthTaResult", result);
+        if (SUCCEEDED(hr) && result != FPC_ERROR_NONE)
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        HRESULT releaseHr = m_Channel->ReleaseSharedBuffer();
+        FpcTraceStatus("HardwareAuthBufferRelease", releaseHr);
+        if (SUCCEEDED(hr))
+        {
+            hr = releaseHr;
+        }
+    }
+    SecureZeroMemory(message, sizeof(message));
+    return hr;
+}
+
+HRESULT
 FpcTee::GetSensorInfo(
     _Out_writes_bytes_(OutLen) PVOID Info,
     _In_ ULONG OutLen
