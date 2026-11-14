@@ -63,6 +63,13 @@ class TzSecureChannel
     HRESULT
     Connect();
 
+    HRESULT
+    GetHardwareAuthKey(
+        _Out_writes_bytes_(Capacity) UCHAR *Buffer,
+        _In_ ULONG Capacity,
+        _Out_ ULONG *Bytes
+    );
+
     BOOL
     Connected() const
     {

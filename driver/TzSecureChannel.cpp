@@ -53,6 +53,21 @@ DEFINE_GUID(
     0xd9
 );
 
+DEFINE_GUID(
+    TZ_KEYMASTER_SERVICE,
+    0xfa4c2e8a,
+    0x5184,
+    0x4c55,
+    0xbe,
+    0x8b,
+    0x32,
+    0x1f,
+    0x9d,
+    0xda,
+    0x00,
+    0x01
+);
+
 namespace
 {
 
@@ -370,4 +385,129 @@ TzSecureChannel::Connect()
         return hr;
     }
     return S_OK;
+}
+
+HRESULT
+TzSecureChannel::GetHardwareAuthKey(
+    _Out_writes_bytes_(Capacity) UCHAR *Buffer,
+    _In_ ULONG Capacity,
+    _Out_ ULONG *Bytes
+)
+{
+    if (Bytes == NULL)
+    {
+        return E_INVALIDARG;
+    }
+    *Bytes = 0;
+    if (Buffer == NULL || Capacity == 0)
+    {
+        return E_INVALIDARG;
+    }
+    SecureZeroMemory(Buffer, Capacity);
+    if (!Connected())
+    {
+        return E_NOT_VALID_STATE;
+    }
+
+    WCHAR path[512];
+    HRESULT hr = FindInterfacePath(TZ_KEYMASTER_SERVICE, path, ARRAYSIZE(path));
+    FpcTraceStatus("KeymasterServiceEnumerate", hr);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+    HANDLE keymaster = CreateFileW(
+        path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+        0, NULL
+    );
+    if (keymaster == INVALID_HANDLE_VALUE)
+    {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+        FpcTraceStatus("KeymasterServiceOpen", hr);
+        return hr;
+    }
+    FpcTraceStatus("KeymasterServiceOpen", S_OK);
+
+    UCHAR request[64] = {};
+    UCHAR reply[0x3c0] = {};
+    do
+    {
+        TR_SERVICE_INFORMATION service = {};
+        DWORD done = 0;
+        if (!DeviceIoControl(
+                keymaster, IOCTL_TR_SERVICE_QUERY, NULL, 0, &service, sizeof(service), &done, NULL
+            ))
+        {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+        }
+        else if (done != sizeof(service) ||
+                 service.InterfaceVersion != TRUSTED_RUNTIME_INTERFACE_VERSION ||
+                 service.ServiceMajorVersion != 1 || service.ServiceMinorVersion != 0)
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
+        }
+        FpcTraceStatus("KeymasterServiceQuery", hr);
+        if (FAILED(hr))
+        {
+            break;
+        }
+
+        const UINT32 command[] = {0x205, 2};
+        CopyMemory(request, command, sizeof(command));
+        TR_SERVICE_REQUEST execute = {};
+        execute.InterfaceVersion = TRUSTED_RUNTIME_INTERFACE_VERSION;
+        execute.ServiceMajorVersion = 1;
+        execute.FunctionCode = 0;
+        execute.InputBuffer = request;
+        execute.InputBufferSize = sizeof(request);
+        execute.OutputBuffer = reply;
+        execute.OutputBufferSize = sizeof(reply);
+        TR_SERVICE_REQUEST_RESPONSE response = {};
+        done = 0;
+        if (!DeviceIoControl(
+                keymaster, IOCTL_TR_EXECUTE_FUNCTION, &execute, sizeof(execute), &response,
+                sizeof(response), &done, NULL
+            ))
+        {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+        }
+        else if (done != sizeof(response) ||
+                 response.InterfaceVersion != TRUSTED_RUNTIME_INTERFACE_VERSION ||
+                 response.BytesWritten < 12 || response.BytesWritten > sizeof(reply))
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        FpcTraceStatus("KeymasterServiceSend", hr);
+        if (FAILED(hr))
+        {
+            break;
+        }
+
+        INT32 result = -1;
+        UINT32 offset = 0;
+        UINT32 length = 0;
+        CopyMemory(&result, reply, sizeof(result));
+        CopyMemory(&offset, reply + 4, sizeof(offset));
+        CopyMemory(&length, reply + 8, sizeof(length));
+        FpcTraceStatus("KeymasterAuthKeyResult", result);
+        if (result != 0)
+        {
+            hr = E_FAIL;
+        }
+        else if (offset < 12 || offset > response.BytesWritten || length == 0 ||
+                 length > response.BytesWritten - offset || length > Capacity)
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        else
+        {
+            CopyMemory(Buffer, reply + offset, length);
+            *Bytes = length;
+        }
+    } while (FALSE);
+
+    SecureZeroMemory(reply, sizeof(reply));
+    SecureZeroMemory(request, sizeof(request));
+    CloseHandle(keymaster);
+    return hr;
 }
