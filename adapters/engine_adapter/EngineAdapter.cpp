@@ -66,11 +66,6 @@ FpcTraceEngineResult(
     return Result;
 }
 
-//
-// WinFPC: vendor command channel shared with the WBDI driver.
-//
-#include "..\..\driver\inc\FpcVendor.h"
-
 ///////////////////////////////////////////////////////////////////////////////
 //
 // WinFPC helper: run one vendor command against the WBDI device through
