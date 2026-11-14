@@ -7,30 +7,19 @@
 //
 // Abstract:
 //
-//     Implementation of the fingerpr TA command layer. See FpcTee.h.
+//     Provisional fpccet command layer. See FpcTee.h.
 //
 
 #include "internal.h"
 #include "FpcTee.h"
 
-namespace {
-
-//
-// Full wire frame: three control words + [group][sub] + payload.
-//
-const ULONG FpcFrameHead = TZ_EXCHANGE_HEAD;                 // 12
-const ULONG FpcMsgHead   = 8;                                // group + sub
-
-} // unnamed namespace
-
 FpcTee::FpcTee()
-    : m_Channel(NULL),
-      m_Session(0)
+    : m_Channel(NULL)
 {
 }
 
 HRESULT
-FpcTee::Attach(_In_ TzSecureChannel *Channel, _In_ UINT32 Session)
+FpcTee::Attach(_In_opt_ TzSecureChannel *Channel)
 {
     if (Channel == NULL) {
         //
@@ -38,14 +27,12 @@ FpcTee::Attach(_In_ TzSecureChannel *Channel, _In_ UINT32 Session)
         // E_NOT_VALID_STATE until a new channel is attached.
         //
         m_Channel = NULL;
-        m_Session = 0;
         return S_OK;
     }
     if (!Channel->Connected()) {
         return E_INVALIDARG;
     }
     m_Channel = Channel;
-    m_Session = Session;
     return S_OK;
 }
 
@@ -63,50 +50,36 @@ FpcTee::Exchange(
     if (InLen > FPC_TEE_MAX_PAYLOAD || OutLen > FPC_TEE_MAX_PAYLOAD) {
         return E_INVALIDARG;
     }
-
-    UCHAR request[FpcFrameHead + FpcMsgHead + FPC_TEE_MAX_PAYLOAD];
-    UCHAR response[FpcFrameHead + FpcMsgHead + FPC_TEE_MAX_PAYLOAD];
-
-    RtlZeroMemory(request, sizeof(request));
-    RtlZeroMemory(response, sizeof(response));
-
-    PUINT32 msg = (PUINT32)(request + FpcFrameHead);
-    msg[0] = Group;
-    msg[1] = Sub;
-    if (InLen && InPayload != NULL) {
-        RtlCopyMemory(request + FpcFrameHead + FpcMsgHead, InPayload, InLen);
+    if ((InLen != 0 && InPayload == NULL) || (OutLen != 0 && OutPayload == NULL)) {
+        return E_INVALIDARG;
     }
-
-    const ULONG requestBytes = FpcFrameHead + FpcMsgHead + InLen;
-    const ULONG responseBytes = FpcFrameHead + FpcMsgHead + OutLen;
-
-    INT32 trustletResult = 0;
-    HRESULT hr = m_Channel->Exchange(m_Session,
-                                     request, requestBytes,
-                                     response, responseBytes,
-                                     &trustletResult);
-    if (FAILED(hr)) {
-        return hr;
+    UCHAR message[8 + FPC_TEE_MAX_PAYLOAD] = {};
+    CopyMemory(message, &Group, sizeof(Group));
+    CopyMemory(message + 4, &Sub, sizeof(Sub));
+    if (InLen != 0) {
+        CopyMemory(message + 8, InPayload, InLen);
     }
-
-    //
-    // First u32 of the response payload is the trustlet result; the
-    // remainder (if any) is caller-visible output.
-    //
-    PUINT32 rsp = (PUINT32)(response + FpcFrameHead);
-    INT32 status = (INT32)rsp[0];
+    INT32 appResult = FPC_ERROR_IO;
+    HRESULT hr = m_Channel->ExchangeShared(message, sizeof(message), &appResult);
+    if (SUCCEEDED(hr) && appResult != 0 &&
+        !(Group == FPC_TEE_GROUP_BIO && (Sub == 2 || (Sub == 4 && appResult == 12))) &&
+                !(Group == FPC_TEE_GROUP_SENSOR &&
+                    (Sub == 4 || (Sub == 1 && appResult == 1)))) {
+        hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
     if (TaStatus != NULL) {
-        *TaStatus = status;
+        *TaStatus = appResult;
     }
-    if (status != FPC_ERROR_NONE) {
-        return HRESULT_FROM_WIN32(ERROR_REQUEST_OUT_OF_SEQUENCE);
+    FpcTraceStatus("FpccetExchange", hr, (Group << 16) | Sub);
+    if (SUCCEEDED(hr) && OutLen != 0) {
+        if (Group == FPC_TEE_GROUP_BIO && Sub == 4 && appResult == 12) {
+            RtlZeroMemory(OutPayload, OutLen);
+        } else {
+            CopyMemory(OutPayload, message + 8, OutLen);
+        }
     }
-    if (OutLen && OutPayload != NULL) {
-        RtlCopyMemory(OutPayload,
-                      response + FpcFrameHead + FpcMsgHead,
-                      OutLen);
-    }
-    return S_OK;
+    SecureZeroMemory(message, sizeof(message));
+    return hr;
 }
 
 HRESULT
@@ -133,18 +106,31 @@ FpcTee::GetSensorInfo(_Out_writes_bytes_(OutLen) PVOID Info, _In_ ULONG OutLen)
     if (Info == NULL || OutLen == 0) {
         return E_INVALIDARG;
     }
-    return Exchange(FPC_TEE_GROUP_DEBUG_INFO, 2, NULL, 0, Info, OutLen, NULL);
+    RtlZeroMemory(Info, OutLen);
+    return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+}
+
+HRESULT
+FpcTee::CheckStatus()
+{
+    if (!IsAttached()) { return E_NOT_VALID_STATE; }
+    UCHAR message[0x418] = {};
+    const UINT32 group = FPC_TEE_GROUP_TA_INFO;
+    CopyMemory(message, &group, sizeof(group));
+    INT32 result = FPC_ERROR_IO;
+    HRESULT hr = m_Channel->ExchangeShared(message, sizeof(message), &result);
+    return FAILED(hr) ? hr : (result == 0 ? S_OK : E_FAIL);
 }
 
 HRESULT
 FpcTee::CaptureImage(_Out_opt_ INT32 *TaStatus)
 {
-    //
-    // The TA parks inside the synchronous send until a finger event or
-    // timeout; 0x0a/4 (capture_image) is the single-shot form used by the
-    // Android capture worker after arming.
-    //
-    return Exchange(FPC_TEE_GROUP_SENSOR, 4, NULL, 0, NULL, 0, TaStatus);
+    UINT32 parameters[] = {1, 0, 0, 0};
+    INT32 result = FPC_ERROR_IO;
+    HRESULT hr = Exchange(FPC_TEE_GROUP_SENSOR, 4, parameters, sizeof(parameters),
+                           NULL, 0, &result);
+    if (TaStatus != NULL) { *TaStatus = result; }
+    return SUCCEEDED(hr) && result != 0 ? WINBIO_E_BAD_CAPTURE : hr;
 }
 
 HRESULT
@@ -154,27 +140,134 @@ FpcTee::BeginEnrol()
 }
 
 HRESULT
+FpcTee::ArmFingerDown()
+{
+    return Exchange(FPC_TEE_GROUP_SENSOR, 3, NULL, 0, NULL, 0, NULL);
+}
+
+HRESULT
+FpcTee::ArmFingerUp()
+{
+    return Exchange(FPC_TEE_GROUP_SENSOR, 2, NULL, 0, NULL, 0, NULL);
+}
+
+HRESULT
+FpcTee::CheckFingerUp(_Out_ BOOLEAN *Released)
+{
+    if (Released == NULL) { return E_INVALIDARG; }
+    *Released = FALSE;
+    INT32 result = FPC_ERROR_IO;
+    HRESULT hr = Exchange(FPC_TEE_GROUP_SENSOR, 1, NULL, 0, NULL, 0, &result);
+    if (SUCCEEDED(hr)) { *Released = result == 1; }
+    return hr;
+}
+
+HRESULT
 FpcTee::Enrol(_Out_opt_ INT32 *TaStatus, _Out_opt_ UINT32 *Remaining)
 {
-    UINT32 out[2] = {0, 0};
-    HRESULT hr = Exchange(FPC_TEE_GROUP_BIO, 2, NULL, 0, out, sizeof(out), TaStatus);
+    UINT32 out = 0;
+    INT32 result = FPC_ERROR_IO;
+    HRESULT hr = Exchange(FPC_TEE_GROUP_BIO, 2, NULL, 0, &out, sizeof(out), &result);
+    if (TaStatus != NULL) { *TaStatus = result; }
     if (SUCCEEDED(hr) && Remaining != NULL) {
-        *Remaining = out[0];
+        *Remaining = out;
+    }
+    if (SUCCEEDED(hr) && result != FPC_ERROR_NONE &&
+        result != FPC_STATUS_ENROLL_PROGRESS &&
+        result != FPC_STATUS_ENROLL_TOO_SIMILAR) {
+        return WINBIO_E_BAD_CAPTURE;
     }
     return hr;
 }
 
 HRESULT
+FpcTee::LoadEmptyDatabase()
+{
+    return Exchange(FPC_TEE_GROUP_BIO, 7, NULL, 0, NULL, 0, NULL);
+}
+
+HRESULT
+FpcTee::ExportDatabase(_Outptr_result_bytebuffer_(*Bytes) UCHAR **Data, _Out_ ULONG *Bytes)
+{
+    if (Data == NULL || Bytes == NULL) { return E_INVALIDARG; }
+    *Data = NULL;
+    *Bytes = 0;
+    ULONG size = 0;
+    ULONG query = 0;
+    HRESULT hr = Exchange(4, 6, &query, sizeof(query), &size, sizeof(size), NULL);
+    if (FAILED(hr)) { return hr; }
+    if (size == 0 || size > FPC_TEE_MAX_DATABASE) {
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    UCHAR *data = (UCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);
+    if (data == NULL) { return E_OUTOFMEMORY; }
+    hr = TransferDatabase(FALSE, data, size);
+    if (FAILED(hr)) {
+        SecureZeroMemory(data, size);
+        HeapFree(GetProcessHeap(), 0, data);
+        return hr;
+    }
+    *Data = data;
+    *Bytes = size;
+    return S_OK;
+}
+
+HRESULT
+FpcTee::ImportDatabase(_In_reads_bytes_(Bytes) const UCHAR *Data, _In_ ULONG Bytes)
+{
+    if (Data == NULL || Bytes == 0 || Bytes > FPC_TEE_MAX_DATABASE) { return E_INVALIDARG; }
+    return TransferDatabase(TRUE, const_cast<UCHAR *>(Data), Bytes);
+}
+
+HRESULT
+FpcTee::TransferDatabase(_In_ BOOLEAN Import, _Inout_updates_bytes_(Bytes) UCHAR *Data,
+                        _In_ ULONG Bytes)
+{
+    ULONG parameters[] = {0, Import ? 1u : 0u, Bytes};
+    HRESULT hr = Exchange(4, 14, parameters, sizeof(parameters), NULL, 0, NULL);
+    if (FAILED(hr)) { return hr; }
+    UCHAR *message = (UCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 0x1000);
+    if (message == NULL) {
+        Exchange(4, 15, NULL, 0, NULL, 0, NULL);
+        return E_OUTOFMEMORY;
+    }
+    const ULONG group = 4;
+    const ULONG command = Import ? 17 : 16;
+    ULONG offset = 0;
+    while (offset < Bytes) {
+        ULONG chunk = min(Bytes - offset, 0x1000u - 0x70u);
+        RtlZeroMemory(message, 0x1000);
+        CopyMemory(message, &group, sizeof(group));
+        CopyMemory(message + 4, &command, sizeof(command));
+        CopyMemory(message + 8, &chunk, sizeof(chunk));
+        if (Import) { CopyMemory(message + 12, Data + offset, chunk); }
+        INT32 remaining = -1;
+        hr = m_Channel->ExchangeShared(message, 0x1000, &remaining);
+        if (FAILED(hr)) { break; }
+        if ((ULONG)remaining != Bytes - offset - chunk) {
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            break;
+        }
+        if (!Import) { CopyMemory(Data + offset, message + 12, chunk); }
+        offset += chunk;
+    }
+    SecureZeroMemory(message, 0x1000);
+    HeapFree(GetProcessHeap(), 0, message);
+    HRESULT finishHr = Exchange(4, 15, NULL, 0, NULL, 0, NULL);
+    return FAILED(hr) ? hr : finishHr;
+}
+
+HRESULT
 FpcTee::EndEnrol(_Out_opt_ UINT32 *TemplateId, _Out_opt_ UINT32 *FingerId)
 {
-    UINT32 out[2] = {0, 0};
-    HRESULT hr = Exchange(FPC_TEE_GROUP_BIO, 3, NULL, 0, out, sizeof(out), NULL);
+    UINT32 fingerId = 0;
+    HRESULT hr = Exchange(FPC_TEE_GROUP_BIO, 3, NULL, 0, &fingerId, sizeof(fingerId), NULL);
     if (SUCCEEDED(hr)) {
         if (TemplateId != NULL) {
-            *TemplateId = out[0];
+            *TemplateId = fingerId;
         }
         if (FingerId != NULL) {
-            *FingerId = out[1];
+            *FingerId = fingerId;
         }
     }
     return hr;
@@ -184,14 +277,14 @@ HRESULT
 FpcTee::Identify(_Out_opt_ INT32 *TaStatus, _Out_opt_ UINT32 *FingerId,
                 _Out_opt_ UINT32 *TemplateId)
 {
-    UINT32 out[2] = {0, 0};
-    HRESULT hr = Exchange(FPC_TEE_GROUP_BIO, 4, NULL, 0, out, sizeof(out), TaStatus);
+    UINT32 fingerId = 0;
+    HRESULT hr = Exchange(FPC_TEE_GROUP_BIO, 4, NULL, 0, &fingerId, sizeof(fingerId), TaStatus);
     if (SUCCEEDED(hr)) {
         if (FingerId != NULL) {
-            *FingerId = out[0];
+            *FingerId = fingerId;
         }
         if (TemplateId != NULL) {
-            *TemplateId = out[1];
+            *TemplateId = fingerId;
         }
     }
     return hr;

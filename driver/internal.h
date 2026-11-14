@@ -138,6 +138,8 @@ Environment:
 #define SAMPLE_MODEL_NAME L"FPC1020"
 #define SAMPLE_SERIAL_NUMBER L"000-000-000"
 
+VOID FpcTraceStatus(_In_z_ PCSTR Stage, _In_ LONG Result, _In_ ULONG Detail = 0);
+
 //
 // WPP startup/teardown are no-ops in this build (see TraceEvents note).
 //

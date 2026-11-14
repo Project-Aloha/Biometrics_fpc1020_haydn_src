@@ -7,15 +7,15 @@
 //
 // Abstract:
 //
-//     Command layer for the FPC fingerpr trustlet, as reverse engineered
-//     from the Xiaomi haydn fingerprint.fpc.so HIDL HAL:
+//     Command layer for the supplied fpccet image, based on its router
+//     and the Xiaomi haydn fingerprint.fpc.so HIDL HAL:
 //
-//       * Messages travel through a shared buffer laid out as
-//             [u32 group][u32 sub][payload...]
-//         with the TA result code as the first u32 of the response
-//         payload (FPC_ERROR_* namespace).
+//       * Group/sub live in a separate shared allocation referenced by
+//         QSEECom_send_modified_cmd, not inline in an SCM send payload.
+//         SCM SHMBRIDGE supplies the physical and user-mode addresses.
+//         Runtime support on the target remains unverified.
 //       * Group/sub pairs used here:
-//             0x06/2  get_sensor_info        0x0a/0  sensor_init
+//             0x0c/0  check_status           0x0a/0  sensor_init
 //             0x0a/3  arm wait_finger_down   0x0a/4  capture_image
 //             0x0a/5  sensor_release         0x0b/0  bio_init
 //             0x0b/1  begin_enrol            0x0b/2  enrol
@@ -23,10 +23,8 @@
 //             0x0b/8  get_finger_ids        0x0b/9  delete_template
 //             0x0b/10 set_active_group      0x0c/1  get_build_info
 //
-//     The Android HAL arms finger-down detection in the TA and then blocks
-//     on the sensor IRQ; on Windows the capture path lets the TA block
-//     inside the synchronous SCM send instead, so arm/capture collapse
-//     into one CaptureImage call.
+//     The Android HAL arms finger-down detection and then waits on the
+//     sensor IRQ. The Windows request path also waits on IRQ/cancel events.
 //
 
 #pragma once
@@ -44,10 +42,15 @@
 #define FPC_ERROR_NOENTITY       (-10)
 #define FPC_ERROR_GENERIC        (-14)
 
+#define FPC_STATUS_ENROLL_PROGRESS       6
+#define FPC_STATUS_ENROLL_LOW_COVERAGE   7
+#define FPC_STATUS_ENROLL_TOO_SIMILAR    8
+#define FPC_STATUS_ENROLL_LOW_QUALITY    9
+#define FPC_STATUS_ENROLL_LOW_MOBILITY  10
+
 //
 // Command groups / subcommands (see header comment).
 //
-#define FPC_TEE_GROUP_DEBUG_INFO   0x06
 #define FPC_TEE_GROUP_SENSOR       0x0a
 #define FPC_TEE_GROUP_BIO          0x0b
 #define FPC_TEE_GROUP_TA_INFO      0x0c
@@ -57,13 +60,14 @@
 // buffer is 0x70 bytes of which 8 are the group/sub header.
 //
 #define FPC_TEE_MAX_PAYLOAD        0x68
+#define FPC_TEE_MAX_DATABASE       (16u * 1024u * 1024u)
 
 class FpcTee
 {
 public:
     FpcTee();
 
-    HRESULT Attach(_In_ TzSecureChannel *Channel, _In_ UINT32 Session);
+    HRESULT Attach(_In_opt_ TzSecureChannel *Channel);
 
     //
     // Core bring-up / teardown.
@@ -71,12 +75,19 @@ public:
     HRESULT SensorInit();
     HRESULT SensorRelease();
     HRESULT BioInit();
+    HRESULT CheckStatus();
 
     //
     // Sensor queries / capture.
     //
     HRESULT GetSensorInfo(_Out_writes_bytes_(OutLen) PVOID Info, _In_ ULONG OutLen);
     HRESULT CaptureImage(_Out_opt_ INT32 *TaStatus);
+    HRESULT ArmFingerDown();
+    HRESULT ArmFingerUp();
+    HRESULT CheckFingerUp(_Out_ BOOLEAN *Released);
+    HRESULT LoadEmptyDatabase();
+    HRESULT ExportDatabase(_Outptr_result_bytebuffer_(*Bytes) UCHAR **Data, _Out_ ULONG *Bytes);
+    HRESULT ImportDatabase(_In_reads_bytes_(Bytes) const UCHAR *Data, _In_ ULONG Bytes);
 
     //
     // Enrollment / identification (match-on-device).
@@ -90,6 +101,8 @@ public:
     BOOL IsAttached() const { return m_Channel != NULL; }
 
 private:
+    HRESULT TransferDatabase(_In_ BOOLEAN Import, _Inout_updates_bytes_(Bytes) UCHAR *Data,
+                             _In_ ULONG Bytes);
     HRESULT Exchange(
         _In_ UINT32 Group,
         _In_ UINT32 Sub,
@@ -98,18 +111,14 @@ private:
         _Out_opt_ INT32 *TaStatus);
 
     TzSecureChannel *m_Channel;
-    UINT32 m_Session;
 };
 
 //
-// Sensor info block returned by 0x06/2 (layout per fpc_tac shared buffer:
-// widths/heights in pixels, plus sensor identifier).
+// HAL fpc_tee_get_sensor_info reads two UINT16 values at shared+8/+10.
 //
 #pragma pack(push, 1)
 typedef struct _FPC_SENSOR_INFO {
-    UINT32 Width;
-    UINT32 Height;
-    UINT32 Reserved[6];
-    CHAR   SensorName[16];
+    UINT16 Width;
+    UINT16 Height;
 } FPC_SENSOR_INFO, *PFPC_SENSOR_INFO;
 #pragma pack(pop)

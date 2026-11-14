@@ -33,7 +33,7 @@ typedef struct _DEVICE_CONTEXT {
 
     //
     // Secure-channel session to the platform secure-channel driver and
-    // the fingerpr command layer riding on it.
+    // the fpccet command layer riding on it.
     //
 
     TzSecureChannel         SecureChannel;
@@ -44,6 +44,25 @@ typedef struct _DEVICE_CONTEXT {
     //
 
     BOOLEAN                 TzReady;
+    BOOLEAN                 BioInitAttempted;
+    HRESULT                 BioInitResult;
+    BOOLEAN                 ObjectsConstructed;
+    BOOLEAN                 Powered;
+    WDFWAITLOCK             SessionLock;
+    WDFINTERRUPT            Interrupt;
+    HANDLE                  FingerEvent;
+    HANDLE                  CancelEvent;
+    HANDLE                  CancelDoneEvent;
+    HANDLE                  StopEvent;
+    BFP_CAPTURE_TOKEN       CaptureToken;
+    BOOLEAN                 CaptureReady;
+    BOOLEAN                 NeedFingerUp;
+    BOOLEAN                 EnrollmentActive;
+    BOOLEAN                 EnrollmentComplete;
+    BOOLEAN                 EnrollmentFinalized;
+    UINT32                  EnrollmentRemaining;
+    volatile LONG           OpenIdleReference;
+    HANDLE                  FileClosedEvent;
 
 } DEVICE_CONTEXT, *PDEVICE_CONTEXT;
 
@@ -58,6 +77,8 @@ DRIVER_INITIALIZE
 DriverEntry;
 
 EVT_WDF_DRIVER_DEVICE_ADD           EvtDeviceAdd;
+EVT_WDF_OBJECT_CONTEXT_DESTROY      EvtDeviceContextDestroy;
+EVT_WDF_OBJECT_CONTEXT_CLEANUP      EvtDriverCleanup;
 
 //
 // PnP / power callbacks (Device.cpp).
@@ -74,6 +95,11 @@ EVT_WDF_DEVICE_D0_EXIT              EvtDeviceD0Exit;
 //
 
 EVT_WDF_IO_QUEUE_IO_DEVICE_CONTROL  EvtIoDeviceControl;
+EVT_WDF_IO_QUEUE_IO_STOP            EvtIoStop;
+EVT_WDF_REQUEST_CANCEL             EvtCaptureCancel;
+EVT_WDF_INTERRUPT_ISR              EvtFingerInterrupt;
+EVT_WDF_FILE_CLEANUP               EvtFileCleanup;
+EVT_WDF_DEVICE_FILE_CREATE         EvtFileCreate;
 
 NTSTATUS
 FpcGetAttributes(
@@ -135,7 +161,8 @@ FpcConnectTrustzone(
 
 VOID
 FpcDisconnectTrustzone(
-    _In_ PDEVICE_CONTEXT Context
+    _In_ PDEVICE_CONTEXT Context,
+    _In_ BOOLEAN CloseChannel = FALSE
     );
 
 //

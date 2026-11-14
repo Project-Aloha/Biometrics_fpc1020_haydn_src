@@ -64,6 +64,11 @@ typedef struct _WINIBIO_ENGINE_CONTEXT {
     DWORD Remaining;
     DWORD TemplateId;
     DWORD FingerId;
+    BOOLEAN SampleReady;
+    BFP_CAPTURE_TOKEN CaptureToken;
+    PUCHAR EnrollmentBlob;
+    ULONG EnrollmentBlobBytes;
+    BOOLEAN DuplicateChecked;
 
     PVOID Reserved1;
     PVOID Reserved2;

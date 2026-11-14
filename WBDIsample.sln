@@ -27,9 +27,6 @@ Global
 		{22EED378-7FE9-4946-A653-05BB1EE20717}.Debug|ARM64EC.ActiveCfg = Debug|ARM64
 		{22EED378-7FE9-4946-A653-05BB1EE20717}.Release|ARM64EC.ActiveCfg = Release|ARM64
 	EndGlobalSection
-	GlobalSection(ProjectDependencies) = postSolution
-		{22EED378-7FE9-4946-A653-05BB1EE20717} = {474A1976-0414-48E7-9F2B-4FDED5BA700C}
-	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
 	EndGlobalSection

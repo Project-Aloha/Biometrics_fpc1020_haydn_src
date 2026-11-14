@@ -39,7 +39,10 @@ NOTES:
 ///////////////////////////////////////////////////////////////////////////////
 #include "precomp.h"
 #include <windows.h>
+#include <winioctl.h>
+#include <winbio_ioctl.h>
 #include "winbio_adapter.h"
+#include "..\..\driver\inc\FpcVendor.h"
 #include "EngineAdapter.h"
 
 //
@@ -67,6 +70,13 @@ SendVendorIoctl(
 {
     DWORD localReturned = 0;
 
+    if (Returned != NULL) {
+        *Returned = 0;
+    }
+    if ((InputBytes != 0 && Input == NULL) ||
+        (OutputBytes != 0 && Output == NULL)) {
+        return E_INVALIDARG;
+    }
     if (Pipeline == NULL ||
         Pipeline->SensorHandle == NULL ||
         Pipeline->SensorHandle == INVALID_HANDLE_VALUE) {
@@ -82,25 +92,171 @@ SendVendorIoctl(
         return HRESULT_FROM_WIN32(GetLastError());
     }
 
+    if (OutputBytes != 0 &&
+        (localReturned > OutputBytes || localReturned < sizeof(UINT32) ||
+         (Code != IOCTL_BFP_COMMIT_ENROLL && localReturned != OutputBytes))) {
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    if (OutputBytes != 0) {
+        UINT32 payloadSize = 0;
+        if (OutputBytes < sizeof(payloadSize)) {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        CopyMemory(&payloadSize, Output, sizeof(payloadSize));
+        if (payloadSize != localReturned) {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+    }
+
     if (Returned != NULL) {
         *Returned = localReturned;
     }
     return S_OK;
 }
 
-//
-// WinFPC: vendor command channel shared with the WBDI driver.
-//
-#include "..\..\driver\inc\FpcVendor.h"
+static HRESULT
+MatchStoredRecords(
+    _Inout_ PWINBIO_PIPELINE Pipeline,
+    _In_ const BFP_CAPTURE_TOKEN *Token,
+    _In_opt_ PWINBIO_IDENTITY Subject,
+    _In_ WINBIO_BIOMETRIC_SUBTYPE SubFactor,
+    _Out_ PWINBIO_IDENTITY Identity,
+    _Out_ PWINBIO_BIOMETRIC_SUBTYPE MatchedSubFactor,
+    _Out_ PBOOLEAN Matched
+    )
+{
+    struct CandidateIdentity {
+        WINBIO_IDENTITY Identity;
+        WINBIO_BIOMETRIC_SUBTYPE SubFactor;
+        BFP_ENROLLMENT_RECORD Record;
+    };
+    *Matched = FALSE;
+    RtlZeroMemory(Identity, sizeof(*Identity));
+    *MatchedSubFactor = WINBIO_SUBTYPE_NO_INFORMATION;
+    ULONG indexVector[] = {0};
+    HRESULT hr = Subject != NULL ?
+        Pipeline->StorageInterface->QueryBySubject(Pipeline, Subject, SubFactor) :
+        Pipeline->StorageInterface->QueryByContent(Pipeline, SubFactor, indexVector, 1);
+    if (hr == WINBIO_E_DATABASE_NO_RESULTS || hr == WINBIO_E_DATABASE_NO_SUCH_RECORD) {
+        return S_OK;
+    }
+    if (FAILED(hr)) { return hr; }
+    UCHAR *request = (UCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, BFP_MAX_DATABASE_BYTES);
+    CandidateIdentity *identities = (CandidateIdentity *)HeapAlloc(
+        GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(CandidateIdentity) * BFP_MAX_CANDIDATES);
+    if (request == NULL || identities == NULL) {
+        if (request != NULL) { HeapFree(GetProcessHeap(), 0, request); }
+        if (identities != NULL) { HeapFree(GetProcessHeap(), 0, identities); }
+        return E_OUTOFMEMORY;
+    }
+    BFP_MATCH_REQUEST header = {};
+    header.Token = *Token;
+    ULONG bytes = sizeof(header);
+    hr = Pipeline->StorageInterface->FirstRecord(Pipeline);
+    while (SUCCEEDED(hr)) {
+        WINBIO_STORAGE_RECORD record = {};
+        hr = Pipeline->StorageInterface->GetCurrentRecord(Pipeline, &record);
+        if (FAILED(hr)) { break; }
+        if (header.CandidateCount >= BFP_MAX_CANDIDATES || record.Identity == NULL ||
+            record.Identity->Type != WINBIO_ID_TYPE_SID ||
+            record.PayloadBlob == NULL || record.PayloadBlobSize != sizeof(BFP_ENROLLMENT_RECORD) ||
+            record.TemplateBlob == NULL || record.TemplateBlobSize == 0 ||
+            bytes > BFP_MAX_DATABASE_BYTES - sizeof(BFP_MATCH_CANDIDATE) ||
+            record.TemplateBlobSize > BFP_MAX_DATABASE_BYTES - bytes - sizeof(BFP_MATCH_CANDIDATE)) {
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            break;
+        }
+        CandidateIdentity *identity = &identities[header.CandidateCount];
+        identity->Identity = *record.Identity;
+        identity->SubFactor = record.SubFactor;
+        CopyMemory(&identity->Record, record.PayloadBlob, sizeof(identity->Record));
+        BFP_MATCH_CANDIDATE candidate = {};
+        candidate.FingerId = identity->Record.FingerId;
+        candidate.DatabaseBytes = (ULONG)record.TemplateBlobSize;
+        CopyMemory(request + bytes, &candidate, sizeof(candidate));
+        bytes += sizeof(candidate);
+        CopyMemory(request + bytes, record.TemplateBlob, candidate.DatabaseBytes);
+        bytes += candidate.DatabaseBytes;
+        ++header.CandidateCount;
+        hr = Pipeline->StorageInterface->NextRecord(Pipeline);
+    }
+    if (hr == WINBIO_E_DATABASE_NO_MORE_RECORDS || hr == WINBIO_E_DATABASE_NO_RESULTS ||
+        hr == WINBIO_E_DATABASE_NO_SUCH_RECORD) { hr = S_OK; }
+    if (SUCCEEDED(hr) && header.CandidateCount != 0) {
+        CopyMemory(request, &header, sizeof(header));
+        BFP_IDENTIFY_RESULT result = {};
+        hr = SendVendorIoctl(Pipeline, IOCTL_BFP_IDENTIFY, request, bytes,
+                             &result, sizeof(result), NULL);
+        if (SUCCEEDED(hr) && result.Matched != 0) {
+            if (result.Matched != 1 || result.CandidateIndex >= header.CandidateCount ||
+                result.FingerId != identities[result.CandidateIndex].Record.FingerId ||
+                result.TemplateId != identities[result.CandidateIndex].Record.TemplateId) {
+                hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            } else {
+                *Identity = identities[result.CandidateIndex].Identity;
+                *MatchedSubFactor = identities[result.CandidateIndex].SubFactor;
+                *Matched = TRUE;
+            }
+        }
+    }
+    SecureZeroMemory(request, bytes);
+    HeapFree(GetProcessHeap(), 0, request);
+    SecureZeroMemory(identities, sizeof(CandidateIdentity) * BFP_MAX_CANDIDATES);
+    HeapFree(GetProcessHeap(), 0, identities);
+    return hr;
+}
 
-//-----------------------------------------------------------------------------
-//
-// WinFPC helper: run one vendor command against the WBDI device through
-// the sensor handle the biometric service opened for this pipeline.
-//
-//-----------------------------------------------------------------------------
+static VOID
+ReleaseEnrollmentData(_Inout_ PWINIBIO_ENGINE_CONTEXT Context)
+{
+    if (Context->EnrollmentBlob != NULL) {
+        SecureZeroMemory(Context->EnrollmentBlob, Context->EnrollmentBlobBytes);
+        HeapFree(GetProcessHeap(), 0, Context->EnrollmentBlob);
+        Context->EnrollmentBlob = NULL;
+        Context->EnrollmentBlobBytes = 0;
+    }
+    Context->DuplicateChecked = FALSE;
+}
 
-
+static HRESULT
+FinalizeEnrollment(_Inout_ PWINBIO_PIPELINE Pipeline)
+{
+    PWINIBIO_ENGINE_CONTEXT context = (PWINIBIO_ENGINE_CONTEXT)Pipeline->EngineContext;
+    if (!context->EnrollmentActive || context->Remaining != 0) {
+        return WINBIO_E_INVALID_DEVICE_STATE;
+    }
+    if (context->EnrollmentBlob != NULL) { return S_OK; }
+    const ULONG capacity = sizeof(BFP_ENROLL_COMMIT) + BFP_MAX_DATABASE_BYTES;
+    UCHAR *output = (UCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, capacity);
+    if (output == NULL) { return E_OUTOFMEMORY; }
+    DWORD returned = 0;
+    HRESULT hr = SendVendorIoctl(Pipeline, IOCTL_BFP_COMMIT_ENROLL,
+                                 NULL, 0, output, capacity, &returned);
+    BFP_ENROLL_COMMIT commit = {};
+    if (SUCCEEDED(hr)) {
+        if (returned < sizeof(commit)) {
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        } else {
+            CopyMemory(&commit, output, sizeof(commit));
+            if (commit.DatabaseBytes == 0 || commit.DatabaseBytes > BFP_MAX_DATABASE_BYTES ||
+                commit.DatabaseBytes != returned - sizeof(commit) ||
+                commit.FingerId == 0 || commit.TemplateId != commit.FingerId) {
+                hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+        }
+    }
+    if (FAILED(hr)) {
+        SecureZeroMemory(output, capacity);
+        HeapFree(GetProcessHeap(), 0, output);
+        return hr;
+    }
+    context->EnrollmentBlob = output;
+    context->EnrollmentBlobBytes = returned;
+    context->TemplateId = commit.TemplateId;
+    context->FingerId = commit.FingerId;
+    context->SampleReady = TRUE;
+    return S_OK;
+}
 
 ///////////////////////////////////////////////////////////////////////////////
 //
@@ -365,6 +521,7 @@ WbioQueryEngineInterface(
     _Out_ PWINBIO_ENGINE_INTERFACE *EngineInterface
     )
 {
+    if (EngineInterface == NULL) { return E_INVALIDARG; }
     *EngineInterface = &g_EngineInterface;
     return S_OK;
 }
@@ -414,7 +571,11 @@ EngineAdapterDetach(
         return E_INVALIDARG;
     }
 
-    HeapFree(GetProcessHeap(), 0, Pipeline->EngineContext);
+    PWINIBIO_ENGINE_CONTEXT context = (PWINIBIO_ENGINE_CONTEXT)Pipeline->EngineContext;
+    SendVendorIoctl(Pipeline, IOCTL_BFP_DISCARD_ENROLL, NULL, 0, NULL, 0, NULL);
+    ReleaseEnrollmentData(context);
+    SecureZeroMemory(context, sizeof(*context));
+    HeapFree(GetProcessHeap(), 0, context);
     Pipeline->EngineContext = NULL;
     return S_OK;
 }
@@ -430,8 +591,11 @@ EngineAdapterClearContext(
         return E_INVALIDARG;
     }
 
-    RtlZeroMemory(Pipeline->EngineContext, sizeof(WINIBIO_ENGINE_CONTEXT));
-    return S_OK;
+    PWINIBIO_ENGINE_CONTEXT context = (PWINIBIO_ENGINE_CONTEXT)Pipeline->EngineContext;
+    HRESULT hr = SendVendorIoctl(Pipeline, IOCTL_BFP_DISCARD_ENROLL, NULL, 0, NULL, 0, NULL);
+    ReleaseEnrollmentData(context);
+    SecureZeroMemory(context, sizeof(*context));
+    return hr;
 }
 //-----------------------------------------------------------------------------
 
@@ -446,17 +610,16 @@ EngineAdapterQueryPreferredFormat(
     UNREFERENCED_PARAMETER(Pipeline);
 
     //
-    // The raw frame never leaves the trustlet, but the pipeline wants
-    // a declared capture format; ANSI 381 raw is the closest fit.
+    // The vendor BIR identifies the current TA-resident frame.
     //
 
     if (StandardFormat == NULL || VendorFormat == NULL) {
         return E_INVALIDARG;
     }
 
-    StandardFormat->Owner = WINBIO_ANSI_381_FORMAT_OWNER;
-    StandardFormat->Type = WINBIO_ANSI_381_FORMAT_TYPE;
-    RtlZeroMemory(VendorFormat, sizeof(WINBIO_UUID));
+    StandardFormat->Owner = WINBIO_NO_FORMAT_OWNER_AVAILABLE;
+    StandardFormat->Type = WINBIO_NO_FORMAT_TYPE_AVAILABLE;
+    *VendorFormat = BfpCaptureFormat;
     return S_OK;
 }
 //-----------------------------------------------------------------------------
@@ -471,7 +634,7 @@ EngineAdapterQueryIndexVectorSize(
     UNREFERENCED_PARAMETER(Pipeline);
 
     //
-    // The storage index is the single trustlet finger id.
+    // All isolated template databases share the content index 0.
     //
 
     if (IndexElementCount == NULL) {
@@ -495,8 +658,7 @@ EngineAdapterQueryHashAlgorithms(
     UNREFERENCED_PARAMETER(Pipeline);
 
     //
-    // Templates never leave the trustlet, so no hash capability is
-    // offered.
+    // No standalone hash capability is offered.
     //
 
     if (AlgorithmCount == NULL ||
@@ -521,14 +683,13 @@ EngineAdapterSetHashAlgorithm(
     )
 {
     UNREFERENCED_PARAMETER(Pipeline);
-    UNREFERENCED_PARAMETER(AlgorithmBufferSize);
     UNREFERENCED_PARAMETER(AlgorithmBuffer);
 
     //
-    // No hash algorithms are advertised; accept and ignore.
+    // No hash algorithms are advertised.
     //
 
-    return S_OK;
+    return AlgorithmBufferSize == 0 ? S_OK : E_NOTIMPL;
 }
 //-----------------------------------------------------------------------------
 
@@ -564,10 +725,6 @@ EngineAdapterAcceptSampleData(
     _Out_ PWINBIO_REJECT_DETAIL RejectDetail
     )
 {
-    UNREFERENCED_PARAMETER(SampleBuffer);
-    UNREFERENCED_PARAMETER(SampleSize);
-    UNREFERENCED_PARAMETER(Purpose);
-
     //
     // Match-on-device: the driver already handed the frame to the
     // trustlet during the WBDI capture, so there is nothing to consume
@@ -575,9 +732,30 @@ EngineAdapterAcceptSampleData(
     // follows up with UpdateEnrollment / IdentifyFeatureSet.
     //
 
-    if (Pipeline == NULL || Pipeline->EngineContext == NULL) {
+    if (Pipeline == NULL || Pipeline->EngineContext == NULL ||
+        SampleBuffer == NULL || SampleSize != sizeof(BFP_CAPTURE_BIR)) {
         return E_INVALIDARG;
     }
+    PWINIBIO_ENGINE_CONTEXT context = (PWINIBIO_ENGINE_CONTEXT)Pipeline->EngineContext;
+    context->SampleReady = FALSE;
+    BFP_CAPTURE_BIR sample;
+    CopyMemory(&sample, SampleBuffer, sizeof(sample));
+    if (sample.Bir.HeaderBlock.Offset != FIELD_OFFSET(BFP_CAPTURE_BIR, Header) ||
+        sample.Bir.HeaderBlock.Size != sizeof(sample.Header) ||
+        sample.Bir.VendorDataBlock.Offset != FIELD_OFFSET(BFP_CAPTURE_BIR, Token) ||
+        sample.Bir.VendorDataBlock.Size != sizeof(sample.Token) ||
+        sample.Bir.StandardDataBlock.Size != 0 || sample.Bir.SignatureBlock.Size != 0 ||
+        sample.Header.Type != WINBIO_TYPE_FINGERPRINT || sample.Header.Purpose != Purpose ||
+        !BfpIsSupportedCaptureFlags(sample.Header.DataFlags) ||
+        (sample.Header.DataFlags & WINBIO_DATA_FLAG_OPTION_MASK_PRESENT) == 0 ||
+        sample.Token.PayloadSize != sizeof(sample.Token) || sample.Token.Purpose != Purpose) {
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    HRESULT hr = SendVendorIoctl(Pipeline, IOCTL_BFP_VALIDATE_CAPTURE,
+                                 &sample.Token, sizeof(sample.Token), NULL, 0, NULL);
+    if (FAILED(hr)) { return hr; }
+    context->CaptureToken = sample.Token;
+    context->SampleReady = TRUE;
     if (RejectDetail != NULL) {
         *RejectDetail = 0;
     }
@@ -616,19 +794,13 @@ EngineAdapterVerifyFeatureSet(
     _Out_ PWINBIO_REJECT_DETAIL RejectDetail
     )
 {
-    BFP_IDENTIFY_RESULT result;
-    PWINBIO_STORAGE_RECORD record = NULL;
-    PBFP_ENROLLMENT_RECORD payload = NULL;
-    HRESULT hr;
-
-    UNREFERENCED_PARAMETER(SubFactor);
-    UNREFERENCED_PARAMETER(HashValue);
-    UNREFERENCED_PARAMETER(HashSize);
+    if (HashValue != NULL) { *HashValue = NULL; }
+    if (HashSize != NULL) { *HashSize = 0; }
 
     if (Pipeline == NULL ||
         Identity == NULL ||
         Match == NULL ||
-        Pipeline->StorageInterface == NULL) {
+        Pipeline->StorageInterface == NULL || Pipeline->EngineContext == NULL) {
         return E_INVALIDARG;
     }
 
@@ -649,48 +821,16 @@ EngineAdapterVerifyFeatureSet(
     // belongs to the claimed account.
     //
 
-    RtlZeroMemory(&result, sizeof(result));
-    hr = SendVendorIoctl(Pipeline,
-                         IOCTL_BFP_IDENTIFY,
-                         NULL, 0,
-                         &result, sizeof(result),
-                         NULL);
-    if (FAILED(hr)) {
-        return hr;
+    PWINIBIO_ENGINE_CONTEXT context = (PWINIBIO_ENGINE_CONTEXT)Pipeline->EngineContext;
+    if (!context->SampleReady ||
+        (context->CaptureToken.Purpose & WINBIO_PURPOSE_VERIFY) == 0) {
+        return WINBIO_E_NO_CAPTURE_DATA;
     }
-    if (!result.Matched) {
-        return S_OK;
-    }
-
-    hr = Pipeline->StorageInterface->QueryBySubject(
-            Pipeline,
-            Identity,
-            WINBIO_SUBTYPE_ANY);
-    while (SUCCEEDED(hr)) {
-        hr = Pipeline->StorageInterface->GetCurrentRecord(
-                Pipeline,
-                record);
-        if (FAILED(hr)) {
-            break;
-        }
-
-        if (record != NULL &&
-            record->PayloadBlobSize >= sizeof(BFP_ENROLLMENT_RECORD)) {
-            payload = (PBFP_ENROLLMENT_RECORD)record->PayloadBlob;
-            if (payload->FingerId == result.FingerId) {
-                *Match = TRUE;
-                return S_OK;
-            }
-        }
-
-        hr = Pipeline->StorageInterface->NextRecord(Pipeline);
-    }
-
-    //
-    // The matched print is not enrolled for the claimed account.
-    //
-
-    return S_OK;
+    context->SampleReady = FALSE;
+    WINBIO_IDENTITY matchedIdentity = {};
+    WINBIO_BIOMETRIC_SUBTYPE matchedSubFactor;
+    return MatchStoredRecords(Pipeline, &context->CaptureToken, Identity, SubFactor,
+                               &matchedIdentity, &matchedSubFactor, Match);
 }
 //-----------------------------------------------------------------------------
 
@@ -707,18 +847,13 @@ EngineAdapterIdentifyFeatureSet(
     _Out_ PWINBIO_REJECT_DETAIL RejectDetail
     )
 {
-    BFP_IDENTIFY_RESULT result;
-    PWINBIO_STORAGE_RECORD record = NULL;
-    ULONG indexVector[1];
-    HRESULT hr;
-
-    UNREFERENCED_PARAMETER(HashValue);
-    UNREFERENCED_PARAMETER(HashSize);
+    if (HashValue != NULL) { *HashValue = NULL; }
+    if (HashSize != NULL) { *HashSize = 0; }
 
     if (Pipeline == NULL ||
         Identity == NULL ||
         SubFactor == NULL ||
-        Pipeline->StorageInterface == NULL) {
+        Pipeline->StorageInterface == NULL || Pipeline->EngineContext == NULL) {
         return E_INVALIDARG;
     }
 
@@ -735,44 +870,16 @@ EngineAdapterIdentifyFeatureSet(
         *RejectDetail = 0;
     }
 
-    RtlZeroMemory(&result, sizeof(result));
-    hr = SendVendorIoctl(Pipeline,
-                         IOCTL_BFP_IDENTIFY,
-                         NULL, 0,
-                         &result, sizeof(result),
-                         NULL);
-    if (FAILED(hr)) {
-        return hr;
+    PWINIBIO_ENGINE_CONTEXT context = (PWINIBIO_ENGINE_CONTEXT)Pipeline->EngineContext;
+    if (!context->SampleReady ||
+        (context->CaptureToken.Purpose & WINBIO_PURPOSE_IDENTIFY) == 0) {
+        return WINBIO_E_NO_CAPTURE_DATA;
     }
-    if (!result.Matched) {
-        return WINBIO_E_UNKNOWN_ID;
-    }
-
-    //
-    // Map the matched finger id back to an account through the
-    // storage index.
-    //
-
-    indexVector[0] = result.FingerId;
-    hr = Pipeline->StorageInterface->QueryByContent(
-            Pipeline,
-            WINBIO_SUBTYPE_ANY,
-            indexVector,
-            1);
-    if (FAILED(hr)) {
-        return WINBIO_E_UNKNOWN_ID;
-    }
-
-    hr = Pipeline->StorageInterface->GetCurrentRecord(
-            Pipeline,
-            record);
-    if (FAILED(hr) || record == NULL || record->Identity == NULL) {
-        return WINBIO_E_UNKNOWN_ID;
-    }
-
-    *Identity = *record->Identity;
-    *SubFactor = record->SubFactor;
-    return S_OK;
+    context->SampleReady = FALSE;
+    BOOLEAN matched = FALSE;
+    HRESULT hr = MatchStoredRecords(Pipeline, &context->CaptureToken, NULL, WINBIO_SUBTYPE_ANY,
+                                     Identity, SubFactor, &matched);
+    return FAILED(hr) ? hr : (matched ? S_OK : WINBIO_E_UNKNOWN_ID);
 }
 //-----------------------------------------------------------------------------
 
@@ -790,6 +897,9 @@ EngineAdapterCreateEnrollment(
         return E_INVALIDARG;
     }
     context = (PWINIBIO_ENGINE_CONTEXT)Pipeline->EngineContext;
+    if (context->EnrollmentActive || context->EnrollmentBlob != NULL) {
+        return WINBIO_E_INVALID_DEVICE_STATE;
+    }
 
     RtlZeroMemory(&begin, sizeof(begin));
     begin.PayloadSize = sizeof(begin);
@@ -832,13 +942,22 @@ EngineAdapterUpdateEnrollment(
     }
 
     RtlZeroMemory(&status, sizeof(status));
+    if (!context->EnrollmentActive || !context->SampleReady ||
+        (context->CaptureToken.Purpose & WINBIO_PURPOSE_ENROLL) == 0) {
+        return WINBIO_E_INVALID_DEVICE_STATE;
+    }
+    context->SampleReady = FALSE;
     hr = SendVendorIoctl(Pipeline,
                          IOCTL_BFP_UPDATE_ENROLL,
-                         NULL, 0,
+                         &context->CaptureToken, sizeof(context->CaptureToken),
                          &status, sizeof(status),
                          NULL);
     if (FAILED(hr)) {
         return hr;
+    }
+    if (FAILED(status.WinBioHresult)) {
+        if (RejectDetail != NULL) { *RejectDetail = WINBIO_FP_POOR_QUALITY; }
+        return status.WinBioHresult;
     }
 
     context->Remaining = status.Remaining;
@@ -871,7 +990,10 @@ EngineAdapterGetEnrollmentStatus(
     // count, so this call simply reports a healthy collection.
     //
 
-    return S_OK;
+    if (!context->EnrollmentActive) {
+        return WINBIO_E_INVALID_DEVICE_STATE;
+    }
+    return context->Remaining == 0 ? S_OK : WINBIO_I_MORE_DATA;
 }
 //-----------------------------------------------------------------------------
 
@@ -909,16 +1031,11 @@ EngineAdapterCheckForDuplicate(
     _Out_ PBOOLEAN Duplicate
     )
 {
-    BFP_IDENTIFY_RESULT result;
-    PWINBIO_STORAGE_RECORD record = NULL;
-    ULONG indexVector[1];
-    HRESULT hr;
-
     if (Pipeline == NULL ||
         Identity == NULL ||
         SubFactor == NULL ||
         Duplicate == NULL ||
-        Pipeline->StorageInterface == NULL) {
+        Pipeline->StorageInterface == NULL || Pipeline->EngineContext == NULL) {
         return E_INVALIDARG;
     }
 
@@ -932,34 +1049,16 @@ EngineAdapterCheckForDuplicate(
     // collection in progress is a duplicate.
     //
 
-    RtlZeroMemory(&result, sizeof(result));
-    hr = SendVendorIoctl(Pipeline,
-                         IOCTL_BFP_IDENTIFY,
-                         NULL, 0,
-                         &result, sizeof(result),
-                         NULL);
-    if (FAILED(hr) || !result.Matched) {
-        return S_OK;
-    }
-
-    indexVector[0] = result.FingerId;
-    hr = Pipeline->StorageInterface->QueryByContent(
-            Pipeline,
-            WINBIO_SUBTYPE_ANY,
-            indexVector,
-            1);
-    if (SUCCEEDED(hr)) {
-        hr = Pipeline->StorageInterface->GetCurrentRecord(
-                Pipeline,
-                record);
-        if (SUCCEEDED(hr) && record != NULL && record->Identity != NULL) {
-            *Identity = *record->Identity;
-            *SubFactor = record->SubFactor;
-            *Duplicate = TRUE;
-        }
-    }
-
-    return S_OK;
+    PWINIBIO_ENGINE_CONTEXT context = (PWINIBIO_ENGINE_CONTEXT)Pipeline->EngineContext;
+    if (context->DuplicateChecked) { return S_OK; }
+    HRESULT hr = FinalizeEnrollment(Pipeline);
+    if (FAILED(hr)) { return hr; }
+    if (!context->SampleReady) { return WINBIO_E_NO_CAPTURE_DATA; }
+    context->SampleReady = FALSE;
+    hr = MatchStoredRecords(Pipeline, &context->CaptureToken, NULL, WINBIO_SUBTYPE_ANY,
+                             Identity, SubFactor, Duplicate);
+    context->DuplicateChecked = SUCCEEDED(hr) && !*Duplicate;
+    return hr;
 }
 //-----------------------------------------------------------------------------
 
@@ -974,10 +1073,9 @@ EngineAdapterCommitEnrollment(
     )
 {
     PWINIBIO_ENGINE_CONTEXT context = NULL;
-    BFP_ENROLL_COMMIT commit;
     BFP_ENROLLMENT_RECORD record;
     WINBIO_STORAGE_RECORD storageRecord;
-    ULONG indexVector[1];
+    ULONG indexVector[] = {0};
     HRESULT hr;
 
     UNREFERENCED_PARAMETER(PayloadBlob);
@@ -986,10 +1084,16 @@ EngineAdapterCommitEnrollment(
     if (Pipeline == NULL ||
         Pipeline->EngineContext == NULL ||
         Identity == NULL ||
-        Pipeline->StorageInterface == NULL) {
+        Pipeline->StorageInterface == NULL || Identity->Type != WINBIO_ID_TYPE_SID ||
+        SubFactor == WINBIO_SUBTYPE_ANY || SubFactor == WINBIO_SUBTYPE_NO_INFORMATION) {
         return E_INVALIDARG;
     }
     context = (PWINIBIO_ENGINE_CONTEXT)Pipeline->EngineContext;
+    if (!context->EnrollmentActive || context->Remaining != 0 ||
+        !context->DuplicateChecked || context->EnrollmentBlob == NULL ||
+        context->EnrollmentBlobBytes <= sizeof(BFP_ENROLL_COMMIT)) {
+        return WINBIO_E_INVALID_DEVICE_STATE;
+    }
 
     //
     // Finalize the collection inside the trustlet, then keep a tiny
@@ -997,19 +1101,8 @@ EngineAdapterCommitEnrollment(
     // later matches can be mapped back to this account.
     //
 
-    RtlZeroMemory(&commit, sizeof(commit));
-    hr = SendVendorIoctl(Pipeline,
-                         IOCTL_BFP_COMMIT_ENROLL,
-                         NULL, 0,
-                         &commit, sizeof(commit),
-                         NULL);
-    if (FAILED(hr)) {
-        return hr;
-    }
-
-    record.TemplateId = commit.TemplateId;
-    record.FingerId = commit.FingerId;
-    indexVector[0] = commit.FingerId;
+    record.TemplateId = context->TemplateId;
+    record.FingerId = context->FingerId;
 
     RtlZeroMemory(&storageRecord, sizeof(storageRecord));
     storageRecord.Identity = (PWINBIO_IDENTITY)Identity;
@@ -1018,14 +1111,16 @@ EngineAdapterCommitEnrollment(
     storageRecord.IndexVector = indexVector;
     storageRecord.PayloadBlobSize = sizeof(record);
     storageRecord.PayloadBlob = (PUCHAR)&record;
+    storageRecord.TemplateBlobSize = context->EnrollmentBlobBytes - sizeof(BFP_ENROLL_COMMIT);
+    storageRecord.TemplateBlob = context->EnrollmentBlob + sizeof(BFP_ENROLL_COMMIT);
 
     hr = Pipeline->StorageInterface->AddRecord(Pipeline, &storageRecord);
-    if (FAILED(hr)) {
-        return hr;
+    if (SUCCEEDED(hr)) {
+        ReleaseEnrollmentData(context);
+        context->EnrollmentActive = FALSE;
+        SendVendorIoctl(Pipeline, IOCTL_BFP_DISCARD_ENROLL, NULL, 0, NULL, 0, NULL);
     }
-
-    context->EnrollmentActive = FALSE;
-    return S_OK;
+    return hr;
 }
 //-----------------------------------------------------------------------------
 
@@ -1049,7 +1144,8 @@ EngineAdapterDiscardEnrollment(
                          NULL, 0,
                          NULL);
 
-    RtlZeroMemory(context, sizeof(WINIBIO_ENGINE_CONTEXT));
+    ReleaseEnrollmentData(context);
+    SecureZeroMemory(context, sizeof(WINIBIO_ENGINE_CONTEXT));
     return hr;
 }
 //-----------------------------------------------------------------------------
@@ -1071,9 +1167,17 @@ EngineAdapterControlUnit(
     HRESULT hr;
 
     //
-    // Straight pass-through to the WBDI driver.
+    // Only the read-only sensor query is exposed through generic controls.
     //
 
+    if (ReceiveDataSize != NULL) { *ReceiveDataSize = 0; }
+    if (OperationStatus != NULL) { *OperationStatus = ERROR_NOT_SUPPORTED; }
+    if (ControlCode != IOCTL_BFP_GET_SENSOR_INFO) {
+        return E_NOTIMPL;
+    }
+    if (SendBufferSize != 0 || ReceiveBufferSize != sizeof(BFP_SENSOR_INFO)) {
+        return E_INVALIDARG;
+    }
     hr = SendVendorIoctl(Pipeline,
                          ControlCode,
                          SendBuffer,

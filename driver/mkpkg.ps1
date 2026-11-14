@@ -1,12 +1,17 @@
 ﻿param(
-    [string]$Configuration = "Release"
+    [ValidateSet('Debug', 'Release')]
+    [string]$Configuration = "Release",
+    [Parameter(Mandatory = $true)]
+    [string]$DriverOutputDir,
+    [Parameter(Mandatory = $true)]
+    [string]$EngineOutputDir,
+    [Parameter(Mandatory = $true)]
+    [string]$KitBinDir
 )
 
 # WinFPC build-time packager: renders the INF and stages driver,
 # engine adapter, their PDBs, the package catalog and its test
-# signature into out\WinFpcDriver. Idempotent; artifacts that are
-# not built yet are skipped, so the package completes whichever
-# project builds last.
+# signature into out\WinFpcDriver after both projects have built.
 
 $ErrorActionPreference = 'Stop'
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path   # driver
@@ -26,70 +31,74 @@ $text = $text.Replace('$ARCH$', $arch)
     [byte[]](0xFF, 0xFE) + [Text.Encoding]::Unicode.GetBytes($text))
 Write-Host "mkpkg: wrote WinFpcDriver.inf ($arch)"
 
-function Copy-Artifact([string[]]$srcDirs, [string]$name) {
+function Copy-Artifact([string]$srcDir, [string]$name) {
     $dst = Join-Path $outDir "$name.dll"
-    $srcDir = $srcDirs | Where-Object { Test-Path $_ } | Select-Object -First 1
-    if (-not $srcDir) {
-        Write-Host "mkpkg: skip $name (not built)"
-        return
-    }
     $dll = Join-Path $srcDir "$name.dll"
-    $exe = Join-Path $srcDir "$name.exe"
-    if (Test-Path $dll) {
-        Copy-Item $dll $dst -Force
-    } elseif (Test-Path $exe) {
-        # toolset quirk: the link output carries the DLL flag but an
-        # .exe name; the bytes are the driver image.
-        Copy-Item $exe $dst -Force
-    } else {
-        Write-Host "mkpkg: skip $name (no image)"
-        return
-    }
+    if (-not (Test-Path $dll)) { throw "Required image missing: $dll" }
+    Copy-Item $dll $dst -Force
     Write-Host "mkpkg: staged $name.dll"
     $pdb = Join-Path $srcDir "$name.pdb"
-    if (Test-Path $pdb) {
-        Copy-Item $pdb (Join-Path $outDir "$name.pdb") -Force
-        Write-Host "mkpkg: staged $name.pdb"
-    }
+    if (-not (Test-Path $pdb)) { throw "Required symbols missing: $pdb" }
+    Copy-Item $pdb (Join-Path $outDir "$name.pdb") -Force
+    Write-Host "mkpkg: staged $name.pdb"
 }
 
-# IntDir follows TargetName, so the image lands directly under the
-# project; the second candidate covers the legacy nested layout.
-Copy-Artifact @((Join-Path $here (Join-Path $arch $Configuration))) 'WinFpcDriver'
-Copy-Artifact @(
-    (Join-Path $root "adapters\engine_adapter\$arch\$Configuration"),
-    (Join-Path $root "adapters\engine_adapter\EngineAdapter\$arch\$Configuration")
-) 'EngineAdapter'
+Copy-Artifact $DriverOutputDir 'WinFpcDriver'
+Copy-Artifact $EngineOutputDir 'EngineAdapter'
 
-$kits = 'D:\Windows Kits\10'
+$engine = Join-Path $outDir 'EngineAdapter.dll'
+$reader = [IO.BinaryReader]::new([IO.File]::OpenRead($engine))
+try {
+    if ($reader.ReadUInt16() -ne 0x5A4D) { throw 'EngineAdapter is not a PE image' }
+    $reader.BaseStream.Position = 0x3C
+    $peOffset = $reader.ReadInt32()
+    if ($peOffset -lt 0x40 -or $peOffset -gt $reader.BaseStream.Length - 96) {
+        throw 'EngineAdapter PE header is outside the image'
+    }
+    $reader.BaseStream.Position = $peOffset
+    if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0xAA64) {
+        throw 'EngineAdapter must be an ARM64 PE image'
+    }
+    $reader.BaseStream.Position = $peOffset + 24
+    if ($reader.ReadUInt16() -ne 0x20B) { throw 'EngineAdapter must use PE32+' }
+    $reader.BaseStream.Position = $peOffset + 24 + 70
+    if (($reader.ReadUInt16() -band 0x80) -eq 0) {
+        throw 'EngineAdapter is missing FORCE_INTEGRITY. Link with /INTEGRITYCHECK.'
+    }
+} finally {
+    $reader.Dispose()
+}
+
+$pfx = Join-Path $here 'certs\winfpc-test.pfx'
+$signtool = Join-Path $KitBinDir 'x64\signtool.exe'
+if (Test-Path $pfx) {
+    if (-not (Test-Path $signtool)) { throw 'SignTool.exe not found' }
+    & $signtool sign /fd SHA256 /ph /f $pfx /p winfpc $engine
+    if ($LASTEXITCODE -ne 0) { throw "EngineAdapter signing failed: $LASTEXITCODE" }
+    Write-Host 'mkpkg: engine embedded signature generated with page hashes'
+} else {
+    throw 'WinBio engine signing certificate missing: certs\winfpc-test.pfx'
+}
 
 # Catalog: hash the staged package. The WDK inf2cat handles every
 # architecture; the ARM64 OS marker carries an RS-level suffix (bare
 # "10_ARM64" is not accepted by the tool).
-$inf2cat = Get-ChildItem (Join-Path $kits 'bin') -Recurse -Filter Inf2Cat.exe |
-    Sort-Object FullName -Descending | Select-Object -First 1
-if ($inf2cat) {
-    & $inf2cat.FullName /driver:$outDir /os:10_RS4_ARM64 | Out-Null
+$inf2cat = Join-Path $KitBinDir 'x86\Inf2Cat.exe'
+if (Test-Path $inf2cat) {
+    $oldCat = Join-Path $outDir 'winfpcdriver.cat'
+    if (Test-Path $oldCat) { Remove-Item $oldCat -Force }
+    & $inf2cat /driver:$outDir /os:10_RS4_ARM64
+    if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed: $LASTEXITCODE" }
+    if (-not (Test-Path $oldCat)) { throw 'Inf2Cat did not produce the catalog' }
     Write-Host "mkpkg: catalog generated"
 } else {
-    Write-Host "mkpkg: Inf2Cat.exe not found - catalog skipped"
+    throw 'Inf2Cat.exe not found'
 }
 
-# Test signature: signs the catalog when driver\certs\winfpc-test.pfx
-# exists. Deploy the matching certificate to the target (or run with
-# test signing enabled) before installing.
-$pfx = Join-Path $here 'certs\winfpc-test.pfx'
+# Target certificate trust and signing policy must also be configured.
 $cat = Join-Path $outDir 'winfpcdriver.cat'
-if ((Test-Path $pfx) -and (Test-Path $cat)) {
-    $signtool = Get-ChildItem (Join-Path $kits 'bin') -Recurse -Filter signtool.exe |
-        Where-Object { $_.FullName -match '\\x64\\' } |
-        Sort-Object FullName -Descending | Select-Object -First 1
-    if ($signtool) {
-        & $signtool.FullName sign /fd SHA256 /f $pfx /p winfpc $cat | Out-Null
-        Write-Host "mkpkg: catalog signed"
-    }
-} else {
-    Write-Host "mkpkg: catalog unsigned (no test pfx)"
-}
+& $signtool sign /fd SHA256 /f $pfx /p winfpc $cat
+if ($LASTEXITCODE -ne 0) { throw "SignTool failed: $LASTEXITCODE" }
+Write-Host "mkpkg: catalog signed"
 
 Write-Host "mkpkg: package at $outDir"

@@ -10,8 +10,8 @@ Abstract:
 
     PnP / power callbacks and WBDI request handling for the WinFPC
     driver. The sensor is owned by the secure world: every capture,
-    enroll and identify step rides the trustlet session established in
-    D0.
+    enroll and identify step requires a lazily established trustlet
+    session. ACPI owns the electrical power sequence.
 
 Environment:
 
@@ -21,23 +21,34 @@ Environment:
 
 #include "internal.h"
 #include "Device.h"
-
-//
-// Trustlet registration names, in preference order. Shared with
-// Driver.cpp tracing only.
-//
-
-const PCSTR FpcTrustletNames[] = {
-    "fpccet",
-    "fingerpr",
-};
-const ULONG FpcTrustletNameCount = ARRAYSIZE(FpcTrustletNames);
+#include <objbase.h>
 
 //
 // Local helpers.
 //
 
 namespace {
+
+class SessionGuard
+{
+public:
+    explicit SessionGuard(WDFWAITLOCK Lock) : m_Lock(Lock)
+    {
+        WdfWaitLockAcquire(m_Lock, NULL);
+    }
+    ~SessionGuard() { Release(); }
+    VOID Release()
+    {
+        if (m_Lock != NULL) {
+            WdfWaitLockRelease(m_Lock);
+            m_Lock = NULL;
+        }
+    }
+    SessionGuard(const SessionGuard &) = delete;
+    SessionGuard &operator=(const SessionGuard &) = delete;
+private:
+    WDFWAITLOCK m_Lock;
+};
 
 NTSTATUS
 HrToNt(
@@ -59,13 +70,10 @@ HrToNt(
 NTSTATUS
 EvtDevicePrepareHardware(
     _In_ WDFDEVICE Device,
-    _In_ WDFCMRESLIST ResourcesTranslated,
-    _In_ WDFCMRESLIST ResourcesRaw
+    _In_ WDFCMRESLIST ResourcesRaw,
+    _In_ WDFCMRESLIST ResourcesTranslated
     )
 {
-    UNREFERENCED_PARAMETER(Device);
-    UNREFERENCED_PARAMETER(ResourcesRaw);
-
     PAGED_CODE();
 
     //
@@ -73,7 +81,25 @@ EvtDevicePrepareHardware(
     // finger-down interrupt - the port cannot work without it.
     //
 
-    return FpcValidateBoardResources(ResourcesTranslated);
+    NTSTATUS status = FpcValidateBoardResources(ResourcesTranslated);
+    FpcTraceStatus("PrepareHardware", status);
+    if (!NT_SUCCESS(status)) { return status; }
+    PDEVICE_CONTEXT context = GetDeviceContext(Device);
+    for (ULONG index = 0; index < WdfCmResourceListGetCount(ResourcesTranslated); ++index) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR translated =
+            WdfCmResourceListGetDescriptor(ResourcesTranslated, index);
+        if (translated == NULL || translated->Type != CmResourceTypeInterrupt) { continue; }
+        WDF_INTERRUPT_CONFIG config;
+        WDF_INTERRUPT_CONFIG_INIT(&config, EvtFingerInterrupt, NULL);
+        config.InterruptRaw = WdfCmResourceListGetDescriptor(ResourcesRaw, index);
+        config.InterruptTranslated = translated;
+        config.PassiveHandling = TRUE;
+        config.AutomaticSerialization = FALSE;
+        status = WdfInterruptCreate(Device, &config, WDF_NO_OBJECT_ATTRIBUTES, &context->Interrupt);
+        FpcTraceStatus("InterruptCreate", status);
+        return status;
+    }
+    return STATUS_DEVICE_CONFIGURATION_ERROR;
 }
 
 NTSTATUS
@@ -82,10 +108,17 @@ EvtDeviceReleaseHardware(
     _In_ WDFCMRESLIST ResourcesTranslated
     )
 {
-    UNREFERENCED_PARAMETER(Device);
     UNREFERENCED_PARAMETER(ResourcesTranslated);
 
     PAGED_CODE();
+    PDEVICE_CONTEXT context = GetDeviceContext(Device);
+    SessionGuard guard(context->SessionLock);
+    FpcDisconnectTrustzone(context, TRUE);
+    if (context->Interrupt != NULL) {
+        WdfObjectDelete(context->Interrupt);
+        context->Interrupt = NULL;
+    }
+    FpcTraceStatus("ReleaseHardware", STATUS_SUCCESS);
     return STATUS_SUCCESS;
 }
 
@@ -167,10 +200,6 @@ FpcValidateBoardResources(
     return STATUS_SUCCESS;
 }
 
-//
-// Power: the trustlet session lives inside the powered window.
-//
-
 NTSTATUS
 EvtDeviceD0Entry(
     _In_ WDFDEVICE Device,
@@ -178,36 +207,25 @@ EvtDeviceD0Entry(
     )
 {
     PDEVICE_CONTEXT context = GetDeviceContext(Device);
-    UNREFERENCED_PARAMETER(PreviousState);
-
-    PAGED_CODE();
-
-    //
-    // The PEP-F power resources tied to FPS1 have applied the sensor
-    // rail vote and the reset sequence by the time this callback runs,
-    // so the sensor is electrically up.
-    //
-
-    return FpcConnectTrustzone(context);
+    SessionGuard guard(context->SessionLock);
+    FpcDisconnectTrustzone(context);
+    context->Powered = TRUE;
+    ResetEvent(context->StopEvent);
+    FpcTraceStatus("D0Entry", STATUS_SUCCESS, PreviousState);
+    return STATUS_SUCCESS;
 }
 
 NTSTATUS
 EvtDeviceD0Exit(
     _In_ WDFDEVICE Device,
-    _In_ WDF_POWER_DEVICE_STATE PreviousState
+    _In_ WDF_POWER_DEVICE_STATE TargetState
     )
 {
     PDEVICE_CONTEXT context = GetDeviceContext(Device);
-    UNREFERENCED_PARAMETER(PreviousState);
-
-    PAGED_CODE();
-
-    //
-    // Park the session before the PEP drops the sensor rail, so the
-    // trustlet never sees the sensor vanish underneath it.
-    //
-
+    SessionGuard guard(context->SessionLock);
     FpcDisconnectTrustzone(context);
+    context->Powered = FALSE;
+    FpcTraceStatus("D0Exit", STATUS_SUCCESS, TargetState);
     return STATUS_SUCCESS;
 }
 
@@ -221,18 +239,22 @@ FpcConnectTrustzone(
     )
 {
     HRESULT hr;
-    UINT32 session = 0;
-    ULONG i;
 
     PAGED_CODE();
 
+    if (!Context->Powered) {
+        return STATUS_DEVICE_NOT_READY;
+    }
+    if (Context->TzReady) {
+        return STATUS_SUCCESS;
+    }
     //
-    // The trustlet is platform property: the TrEE extension registers
-    // it and the platform loads it at boot. All the driver does is
-    // resolve the running instance and bring its sensor path up.
+    // The platform owns the trustlet image. Open its registered TrEE
+    // service and let TrEE retain its application ID for command sends.
     //
 
     hr = Context->SecureChannel.Connect();
+    FpcTraceStatus("ScmConnect", hr);
     if (FAILED(hr)) {
         TraceEvents(TRACE_LEVEL_ERROR,
                     BIOMETRIC_TRACE_DEVICE,
@@ -241,28 +263,9 @@ FpcConnectTrustzone(
         return HrToNt(hr);
     }
 
-    for (i = 0; i < FpcTrustletNameCount; i++) {
-        hr = Context->SecureChannel.QueryTrustlet(FpcTrustletNames[i],
-                                                  &session);
-        if (SUCCEEDED(hr)) {
-            TraceEvents(TRACE_LEVEL_INFORMATION,
-                        BIOMETRIC_TRACE_DEVICE,
-                        "%!FUNC! attached to trustlet %s",
-                        FpcTrustletNames[i]);
-            break;
-        }
-    }
-
+    hr = Context->FpcTee.Attach(&Context->SecureChannel);
     if (FAILED(hr)) {
-        TraceEvents(TRACE_LEVEL_ERROR,
-                    BIOMETRIC_TRACE_DEVICE,
-                    "%!FUNC! no fingerprint trustlet running %!hresult!",
-                    hr);
-        return HrToNt(hr);
-    }
-
-    hr = Context->FpcTee.Attach(&Context->SecureChannel, session);
-    if (FAILED(hr)) {
+        FpcDisconnectTrustzone(Context, TRUE);
         return HrToNt(hr);
     }
 
@@ -272,23 +275,33 @@ FpcConnectTrustzone(
     //
 
     hr = Context->FpcTee.SensorInit();
+    FpcTraceStatus("SensorInit", hr);
     if (FAILED(hr)) {
         TraceEvents(TRACE_LEVEL_ERROR,
                     BIOMETRIC_TRACE_DEVICE,
                     "%!FUNC! trustlet sensor init failed %!hresult!",
                     hr);
-        Context->FpcTee.Attach(NULL, 0);
+        FpcDisconnectTrustzone(Context);
         return HrToNt(hr);
     }
 
-    hr = Context->FpcTee.BioInit();
+    if (!Context->BioInitAttempted) {
+        hr = Context->FpcTee.BioInit();
+        Context->BioInitResult = hr;
+        Context->BioInitAttempted = TRUE;
+        FpcTraceStatus("BioInit", hr);
+    } else {
+        hr = Context->BioInitResult;
+        FpcTraceStatus("BioInitReused", hr);
+    }
     if (FAILED(hr)) {
         TraceEvents(TRACE_LEVEL_ERROR,
                     BIOMETRIC_TRACE_DEVICE,
                     "%!FUNC! trustlet bio init failed %!hresult!",
                     hr);
-        Context->FpcTee.SensorRelease();
-        Context->FpcTee.Attach(NULL, 0);
+        HRESULT releaseHr = Context->FpcTee.SensorRelease();
+        FpcTraceStatus("SensorInitRollback", releaseHr);
+        FpcDisconnectTrustzone(Context);
         return HrToNt(hr);
     }
 
@@ -298,28 +311,97 @@ FpcConnectTrustzone(
 
 VOID
 FpcDisconnectTrustzone(
-    _In_ PDEVICE_CONTEXT Context
+    _In_ PDEVICE_CONTEXT Context,
+    _In_ BOOLEAN CloseChannel
     )
 {
     PAGED_CODE();
 
-    if (!Context->TzReady) {
-        return;
+    //
+    // Release the sensor session, not the platform-owned trustlet image.
+    //
+
+    if (Context->TzReady) {
+        HRESULT hr = Context->FpcTee.SensorRelease();
+        FpcTraceStatus("SensorRelease", hr);
     }
-
-    //
-    // Park the sensor path and drop the protocol binding. The trustlet
-    // itself stays loaded; its lifecycle belongs to the platform.
-    //
-
-    Context->FpcTee.SensorRelease();
-    Context->FpcTee.Attach(NULL, 0);
+    Context->FpcTee.Attach(NULL);
     Context->TzReady = FALSE;
+    Context->CaptureReady = FALSE;
+    Context->NeedFingerUp = FALSE;
+    Context->EnrollmentActive = FALSE;
+    Context->EnrollmentComplete = FALSE;
+    Context->EnrollmentFinalized = FALSE;
+    Context->EnrollmentRemaining = 0;
+    SecureZeroMemory(&Context->CaptureToken, sizeof(Context->CaptureToken));
+    HRESULT hr = CloseChannel ? Context->SecureChannel.Disconnect()
+                              : Context->SecureChannel.ReleaseSharedBuffer();
+    if (CloseChannel && SUCCEEDED(hr)) {
+        Context->BioInitAttempted = FALSE;
+        Context->BioInitResult = E_NOT_VALID_STATE;
+    }
+    FpcTraceStatus(CloseChannel ? "ScmDisconnect" : "TrustzoneReset", hr);
 }
 
 //
 // I/O dispatch.
 //
+
+BOOLEAN
+EvtFingerInterrupt(_In_ WDFINTERRUPT Interrupt, _In_ ULONG MessageID)
+{
+    UNREFERENCED_PARAMETER(MessageID);
+    SetEvent(GetDeviceContext(WdfInterruptGetDevice(Interrupt))->FingerEvent);
+    return TRUE;
+}
+
+VOID
+EvtCaptureCancel(_In_ WDFREQUEST Request)
+{
+    PDEVICE_CONTEXT context = GetDeviceContext(WdfIoQueueGetDevice(WdfRequestGetIoQueue(Request)));
+    SetEvent(context->CancelEvent);
+    SetEvent(context->CancelDoneEvent);
+}
+
+VOID
+EvtIoStop(_In_ WDFQUEUE Queue, _In_ WDFREQUEST Request, _In_ ULONG ActionFlags)
+{
+    UNREFERENCED_PARAMETER(Request);
+    UNREFERENCED_PARAMETER(ActionFlags);
+    SetEvent(GetDeviceContext(WdfIoQueueGetDevice(Queue))->StopEvent);
+}
+
+VOID
+EvtFileCleanup(_In_ WDFFILEOBJECT FileObject)
+{
+    PDEVICE_CONTEXT context = GetDeviceContext(WdfFileObjectGetDevice(FileObject));
+    SetEvent(context->FileClosedEvent);
+    SessionGuard guard(context->SessionLock);
+    FpcDisconnectTrustzone(context);
+    if (InterlockedExchange(&context->OpenIdleReference, 0) != 0) {
+        WdfDeviceResumeIdle(WdfFileObjectGetDevice(FileObject));
+    }
+}
+
+VOID
+EvtFileCreate(_In_ WDFDEVICE Device, _In_ WDFREQUEST Request, _In_ WDFFILEOBJECT FileObject)
+{
+    UNREFERENCED_PARAMETER(FileObject);
+    NTSTATUS status = WdfDeviceStopIdle(Device, TRUE);
+    if (NT_SUCCESS(status)) {
+        PDEVICE_CONTEXT context = GetDeviceContext(Device);
+        SessionGuard guard(context->SessionLock);
+        if (InterlockedCompareExchange(&context->OpenIdleReference, 1, 0) != 0) {
+            WdfDeviceResumeIdle(Device);
+            status = STATUS_SHARING_VIOLATION;
+        } else {
+            FpcDisconnectTrustzone(context);
+            ResetEvent(context->FileClosedEvent);
+        }
+    }
+    FpcTraceStatus("FileCreate", status);
+    WdfRequestComplete(Request, status);
+}
 
 VOID
 EvtIoDeviceControl(
@@ -335,6 +417,28 @@ EvtIoDeviceControl(
     PDEVICE_CONTEXT context;
 
     context = GetDeviceContext(WdfIoQueueGetDevice(Queue));
+    SessionGuard guard(context->SessionLock);
+    if (WaitForSingleObject(context->StopEvent, 0) == WAIT_OBJECT_0 ||
+        WaitForSingleObject(context->FileClosedEvent, 0) == WAIT_OBJECT_0) {
+        guard.Release();
+        WdfRequestComplete(Request, STATUS_DEVICE_NOT_READY);
+        return;
+    }
+    if (IoControlCode == IOCTL_BFP_BEGIN_ENROLL) {
+        FpcDisconnectTrustzone(context);
+    }
+
+    if (IoControlCode == IOCTL_BIOMETRIC_GET_SENSOR_STATUS ||
+        IoControlCode == IOCTL_BIOMETRIC_CAPTURE_DATA ||
+        (IoControlCode >= IOCTL_BFP_GET_SENSOR_INFO && IoControlCode <= IOCTL_BFP_IDENTIFY)) {
+        status = FpcConnectTrustzone(context);
+        if (!NT_SUCCESS(status)) {
+            FpcTraceStatus("RequestNotReady", status, IoControlCode);
+            guard.Release();
+            WdfRequestCompleteWithInformation(Request, STATUS_DEVICE_NOT_READY, 0);
+            return;
+        }
+    }
 
     switch (IoControlCode) {
 
@@ -377,22 +481,22 @@ EvtIoDeviceControl(
         status = STATUS_INVALID_DEVICE_REQUEST;
         break;
 
+    case IOCTL_BFP_GET_SENSOR_INFO:
+    case IOCTL_BFP_BEGIN_ENROLL:
+    case IOCTL_BFP_UPDATE_ENROLL:
+    case IOCTL_BFP_COMMIT_ENROLL:
+    case IOCTL_BFP_DISCARD_ENROLL:
+    case IOCTL_BFP_IDENTIFY:
+    case IOCTL_BFP_VALIDATE_CAPTURE:
+        status = FpcControlUnit(Request,
+                                IoControlCode,
+                                InputBufferLength,
+                                OutputBufferLength,
+                                context,
+                                &information);
+        break;
+
     default:
-
-        //
-        // Vendor range: on-device enroll / identify commands.
-        //
-
-        if ((IoControlCode & IOCTL_BIOMETRIC_VENDOR) == IOCTL_BIOMETRIC_VENDOR) {
-            status = FpcControlUnit(Request,
-                                    IoControlCode,
-                                    InputBufferLength,
-                                    OutputBufferLength,
-                                    context,
-                                    &information);
-            break;
-        }
-
         TraceEvents(TRACE_LEVEL_ERROR,
                     BIOMETRIC_TRACE_QUEUE,
                     "%!FUNC! unsupported ioctl 0x%x",
@@ -401,6 +505,8 @@ EvtIoDeviceControl(
         break;
     }
 
+    FpcTraceStatus("RequestComplete", status, IoControlCode);
+    guard.Release();
     WdfRequestCompleteWithInformation(Request, status, information);
 }
 
@@ -434,8 +540,7 @@ FpcGetAttributes(
     if (OutputBufferLength < sizeof(WINBIO_SENSOR_ATTRIBUTES)) {
         attributes->PayloadSize = (DWORD) sizeof(WINBIO_SENSOR_ATTRIBUTES);
         *Information = sizeof(DWORD);
-    return STATUS_SUCCESS;
-        return STATUS_SUCCESS;   // already completed
+        return STATUS_SUCCESS;
     }
 
     RtlZeroMemory(attributes, sizeof(WINBIO_SENSOR_ATTRIBUTES));
@@ -453,8 +558,8 @@ FpcGetAttributes(
     attributes->Capabilities = WINBIO_CAPABILITY_SENSOR |
                                WINBIO_CAPABILITY_PROCESSING;
     attributes->SupportedFormatEntries = 1;
-    attributes->SupportedFormat[0].Owner = WINBIO_ANSI_381_FORMAT_OWNER;
-    attributes->SupportedFormat[0].Type = WINBIO_ANSI_381_FORMAT_TYPE;
+    attributes->SupportedFormat[0].Owner = WINBIO_NO_FORMAT_OWNER_AVAILABLE;
+    attributes->SupportedFormat[0].Type = WINBIO_NO_FORMAT_TYPE_AVAILABLE;
     RtlCopyMemory(attributes->ManufacturerName,
                   SAMPLE_MANUFACTURER_NAME,
                   (wcslen(SAMPLE_MANUFACTURER_NAME) + 1) * sizeof(WCHAR));
@@ -468,7 +573,6 @@ FpcGetAttributes(
     attributes->FirmwareVersion.MinorVersion = 0;
 
     *Information = attributes->PayloadSize;
-    return STATUS_SUCCESS;
     return STATUS_SUCCESS;
 }
 
@@ -502,27 +606,12 @@ FpcReset(
     payload->WinBioHresult = S_OK;
 
     //
-    // Recycle the sensor path inside the trustlet. Reset failures
-    // surface through the payload HRESULT below.
+    // Reset the local session only; do not change ACPI power or GPIOs.
     //
 
-    if (Context->TzReady) {
-        HRESULT tzHr;
-
-        Context->FpcTee.SensorRelease();
-        tzHr = Context->FpcTee.SensorInit();
-
-        if (FAILED(tzHr)) {
-            TraceEvents(TRACE_LEVEL_ERROR,
-                        BIOMETRIC_TRACE_DEVICE,
-                        "%!FUNC! trustlet sensor reinit failed %!hresult!",
-                        tzHr);
-            payload->WinBioHresult = WINBIO_E_SENSOR_UNAVAILABLE;
-        }
-    }
+    FpcDisconnectTrustzone(Context);
 
     *Information = payload->PayloadSize;
-    return STATUS_SUCCESS;
     return STATUS_SUCCESS;
 }
 
@@ -551,15 +640,14 @@ FpcCalibrate(
     }
 
     //
-    // Calibration is owned by the trustlet; nothing to report.
+    // No calibration command has been implemented.
     //
 
     RtlZeroMemory(info, sizeof(WINBIO_CALIBRATION_INFO));
     info->PayloadSize = (DWORD) sizeof(WINBIO_CALIBRATION_INFO);
-    info->WinBioHresult = S_OK;
+    info->WinBioHresult = E_NOTIMPL;
 
     *Information = info->PayloadSize;
-    return STATUS_SUCCESS;
     return STATUS_SUCCESS;
 }
 
@@ -599,15 +687,9 @@ FpcGetSensorStatus(
     //
 
     if (Context->TzReady) {
-        FPC_SENSOR_INFO sensorInfo;
-        HRESULT tzHr = Context->FpcTee.GetSensorInfo(&sensorInfo,
-                                                     sizeof(sensorInfo));
+        HRESULT tzHr = Context->FpcTee.CheckStatus();
 
         if (SUCCEEDED(tzHr)) {
-            TraceEvents(TRACE_LEVEL_INFORMATION,
-                        BIOMETRIC_TRACE_DEVICE,
-                        "%!FUNC! trustlet reports sensor %.16s",
-                        sensorInfo.SensorName);
             diagnostics->SensorStatus = WINBIO_SENSOR_READY;
         } else {
             TraceEvents(TRACE_LEVEL_ERROR,
@@ -623,7 +705,6 @@ FpcGetSensorStatus(
     }
 
     *Information = diagnostics->PayloadSize;
-    return STATUS_SUCCESS;
     return STATUS_SUCCESS;
 }
 
@@ -648,6 +729,8 @@ FpcCaptureData(
     // Validate the request shape first.
     //
 
+    Context->CaptureReady = FALSE;
+    SecureZeroMemory(&Context->CaptureToken, sizeof(Context->CaptureToken));
     if (InputBufferLength < sizeof(WINBIO_CAPTURE_PARAMETERS)) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -657,6 +740,11 @@ FpcCaptureData(
                                            (PVOID *)&captureParams,
                                            NULL);
     if (!NT_SUCCESS(status) || captureParams == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    WINBIO_CAPTURE_PARAMETERS parameters = *captureParams;
+    captureParams = &parameters;
+    if (parameters.PayloadSize != sizeof(parameters)) {
         return STATUS_INVALID_PARAMETER;
     }
 
@@ -672,19 +760,25 @@ FpcCaptureData(
     // Size probe: too-small buffers receive the required payload size.
     //
 
-    if (OutputBufferLength < sizeof(WINBIO_CAPTURE_DATA)) {
-        captureData->PayloadSize = (DWORD) sizeof(WINBIO_CAPTURE_DATA);
+    const ULONG required = FIELD_OFFSET(WINBIO_CAPTURE_DATA, CaptureData.Data) + sizeof(BFP_CAPTURE_BIR);
+    if (OutputBufferLength < required) {
+        captureData->PayloadSize = required;
         *Information = sizeof(DWORD);
-    return STATUS_SUCCESS;
-        return STATUS_SUCCESS;   // already completed
+        FpcTraceStatus("CaptureSizeProbe", (LONG)OutputBufferLength, required);
+        return STATUS_SUCCESS;
     }
 
-    RtlZeroMemory(captureData, sizeof(WINBIO_CAPTURE_DATA));
-    captureData->PayloadSize = (DWORD) sizeof(WINBIO_CAPTURE_DATA);
+    RtlZeroMemory(captureData, required);
+    captureData->PayloadSize = required;
     captureData->WinBioHresult = WINBIO_E_NO_CAPTURE_DATA;
     captureData->SensorStatus = WINBIO_SENSOR_FAILURE;
     captureData->RejectDetail = 0;
     captureData->CaptureData.Size = 0;
+
+    FpcTraceStatus("CaptureParameters", captureParams->Flags, captureParams->Purpose);
+    FpcTraceStatus("CaptureFormat",
+                   ((ULONG)captureParams->Format.Owner << 16) | captureParams->Format.Type,
+                   IsEqualGUID(captureParams->VendorFormat, BfpCaptureFormat));
 
     //
     // Check purpose, format and type.
@@ -692,45 +786,119 @@ FpcCaptureData(
 
     if (captureParams->Purpose == WINBIO_NO_PURPOSE_AVAILABLE) {
         captureData->WinBioHresult = WINBIO_E_UNSUPPORTED_PURPOSE;
-    } else if ((captureParams->Format.Type != WINBIO_ANSI_381_FORMAT_TYPE) ||
-               (captureParams->Format.Owner != WINBIO_ANSI_381_FORMAT_OWNER)) {
+    } else if (captureParams->Format.Type != WINBIO_NO_FORMAT_TYPE_AVAILABLE ||
+               captureParams->Format.Owner != WINBIO_NO_FORMAT_OWNER_AVAILABLE ||
+               !IsEqualGUID(captureParams->VendorFormat, BfpCaptureFormat)) {
         captureData->WinBioHresult = WINBIO_E_UNSUPPORTED_DATA_FORMAT;
-    } else if (captureParams->Flags != WINBIO_DATA_FLAG_RAW) {
+    } else if (!BfpIsSupportedCaptureFlags(captureParams->Flags)) {
         captureData->WinBioHresult = WINBIO_E_UNSUPPORTED_DATA_TYPE;
     }
 
     //
-    // Run the capture round trip through the trustlet. The exchange
-    // blocks until the trustlet reports a finger event (or an error),
-    // which stands in for the interrupt-driven capture flow the
-    // Android HAL implements with the kernel GPIO node. The queue runs
-    // parallel and WinBio keeps a single capture in flight, so the
-    // serialization is acceptable.
-    //
-    // The matcher lives inside the trustlet, so on success the raw
-    // frame is not exposed to the HLOS and the capture payload stays
-    // empty.
+    // The dispatcher completes only after cancellation has been disarmed.
     //
 
     if (Context->TzReady &&
         captureData->WinBioHresult == WINBIO_E_NO_CAPTURE_DATA) {
 
-        INT32 trustletStatus = 0;
-        HRESULT tzHr = Context->FpcTee.CaptureImage(&trustletStatus);
-
+        Context->CaptureReady = FALSE;
+        ResetEvent(Context->FingerEvent);
+        ResetEvent(Context->CancelEvent);
+        ResetEvent(Context->CancelDoneEvent);
+        status = WdfRequestMarkCancelableEx(Request, EvtCaptureCancel);
+        if (!NT_SUCCESS(status)) { return status; }
+        HRESULT tzHr = S_OK;
+        HANDLE events[] = {Context->CancelEvent, Context->StopEvent,
+                   Context->FileClosedEvent, Context->FingerEvent};
+        if (Context->NeedFingerUp) {
+            BOOLEAN released = FALSE;
+            const ULONGLONG deadline = GetTickCount64() + 30000;
+            do {
+                ResetEvent(Context->FingerEvent);
+                tzHr = Context->FpcTee.ArmFingerUp();
+                if (SUCCEEDED(tzHr)) { tzHr = Context->FpcTee.CheckFingerUp(&released); }
+                if (FAILED(tzHr) || released) { break; }
+                ULONGLONG now = GetTickCount64();
+                DWORD wait = now >= deadline ? WAIT_TIMEOUT : WaitForMultipleObjects(
+                    ARRAYSIZE(events), events, FALSE, (DWORD)(deadline - now));
+                if (wait != WAIT_OBJECT_0 + 3) {
+                    tzHr = HRESULT_FROM_WIN32(wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : ERROR_CANCELLED);
+                    break;
+                }
+            } while (!released);
+            if (SUCCEEDED(tzHr)) { Context->NeedFingerUp = FALSE; }
+        }
         if (SUCCEEDED(tzHr)) {
-            captureData->WinBioHresult = S_OK;
-            captureData->SensorStatus = WINBIO_SENSOR_READY;
+            tzHr = Context->FpcTee.ArmFingerDown();
+            if (SUCCEEDED(tzHr)) {
+                ResetEvent(Context->FingerEvent);
+            }
+        }
+        DWORD waitResult = FAILED(tzHr) ? WAIT_FAILED :
+            WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, 30000);
+        if (waitResult == WAIT_OBJECT_0 + 3) {
+            INT32 trustletStatus = 0;
+            Context->NeedFingerUp = TRUE;
+            tzHr = Context->FpcTee.CaptureImage(&trustletStatus);
+            FpcTraceStatus("CaptureTaResult", trustletStatus, tzHr);
+        } else if (SUCCEEDED(tzHr)) {
+            tzHr = HRESULT_FROM_WIN32(waitResult == WAIT_TIMEOUT ? ERROR_TIMEOUT : ERROR_CANCELLED);
+        }
+        NTSTATUS cancelStatus = WdfRequestUnmarkCancelable(Request);
+        if (cancelStatus == STATUS_CANCELLED) {
+            WaitForSingleObject(Context->CancelDoneEvent, INFINITE);
+            FpcDisconnectTrustzone(Context);
+            return STATUS_CANCELLED;
+        }
+        if (!NT_SUCCESS(cancelStatus)) {
+            FpcDisconnectTrustzone(Context);
+            return cancelStatus;
+        }
+        if (FAILED(tzHr) || WaitForSingleObject(Context->StopEvent, 0) == WAIT_OBJECT_0 ||
+            WaitForSingleObject(Context->FileClosedEvent, 0) == WAIT_OBJECT_0) {
+            if (tzHr != WINBIO_E_BAD_CAPTURE ||
+                WaitForSingleObject(Context->StopEvent, 0) == WAIT_OBJECT_0 ||
+                WaitForSingleObject(Context->FileClosedEvent, 0) == WAIT_OBJECT_0) {
+                FpcDisconnectTrustzone(Context);
+            }
+            captureData->WinBioHresult = FAILED(tzHr) ? tzHr : WINBIO_E_SENSOR_UNAVAILABLE;
+            if (tzHr == WINBIO_E_BAD_CAPTURE) {
+                captureData->SensorStatus = WINBIO_SENSOR_REJECT;
+                captureData->RejectDetail = WINBIO_FP_POOR_QUALITY;
+            }
         } else {
-            TraceEvents(TRACE_LEVEL_ERROR,
-                        BIOMETRIC_TRACE_DEVICE,
-                        "%!FUNC! trustlet capture failed %!hresult! status %d",
-                        tzHr, trustletStatus);
+            BFP_CAPTURE_BIR bir = {};
+            bir.Bir.HeaderBlock.Offset = FIELD_OFFSET(BFP_CAPTURE_BIR, Header);
+            bir.Bir.HeaderBlock.Size = sizeof(bir.Header);
+            bir.Bir.VendorDataBlock.Offset = FIELD_OFFSET(BFP_CAPTURE_BIR, Token);
+            bir.Bir.VendorDataBlock.Size = sizeof(bir.Token);
+            bir.Header.HeaderVersion = WINBIO_CBEFF_HEADER_VERSION;
+            bir.Header.ValidFields = WINBIO_BIR_FIELD_CBEFF_HEADER_VERSION |
+                WINBIO_BIR_FIELD_PATRON_HEADER_VERSION | WINBIO_BIR_FIELD_BIOMETRIC_TYPE |
+                WINBIO_BIR_FIELD_BIOMETRIC_SUBTYPE | WINBIO_BIR_FIELD_BIOMETRIC_PURPOSE;
+            bir.Header.PatronHeaderVersion = WINBIO_PATRON_HEADER_VERSION;
+            bir.Header.DataFlags = captureParams->Flags | WINBIO_DATA_FLAG_OPTION_MASK_PRESENT;
+            bir.Header.Type = WINBIO_TYPE_FINGERPRINT;
+            bir.Header.Purpose = captureParams->Purpose;
+            bir.Header.Subtype = WINBIO_SUBTYPE_NO_INFORMATION;
+            bir.Token.PayloadSize = sizeof(bir.Token);
+            bir.Token.Purpose = captureParams->Purpose;
+            HRESULT nonceHr = CoCreateGuid(&bir.Token.Nonce);
+            if (FAILED(nonceHr)) {
+                captureData->WinBioHresult = nonceHr;
+            } else {
+                Context->CaptureToken = bir.Token;
+                Context->CaptureReady = TRUE;
+                CopyMemory(captureData->CaptureData.Data, &bir, sizeof(bir));
+                captureData->CaptureData.Size = sizeof(bir);
+                captureData->WinBioHresult = S_OK;
+                captureData->SensorStatus = WINBIO_SENSOR_ACCEPT;
+            }
         }
     }
 
+    FpcTraceStatus("CaptureResult", captureData->WinBioHresult, captureData->CaptureData.Size);
     *Information = captureData->PayloadSize;
-    return STATUS_SUCCESS;
     return STATUS_SUCCESS;
 }
 
@@ -783,6 +951,15 @@ FpcControlUnit(
 
     switch (IoControlCode) {
 
+    case IOCTL_BFP_VALIDATE_CAPTURE: {
+        if (InputBufferLength != sizeof(BFP_CAPTURE_TOKEN) || inputBuffer == NULL ||
+            !Context->CaptureReady ||
+            memcmp(inputBuffer, &Context->CaptureToken, sizeof(Context->CaptureToken)) != 0) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        return STATUS_SUCCESS;
+    }
+
     case IOCTL_BFP_GET_SENSOR_INFO: {
         PBFP_SENSOR_INFO info = (PBFP_SENSOR_INFO)outputBuffer;
         FPC_SENSOR_INFO taInfo;
@@ -796,14 +973,14 @@ FpcControlUnit(
         info->PayloadSize = sizeof(BFP_SENSOR_INFO);
         info->MaxEnrollments = 5;   // FPC1020 class sensors keep five prints
 
-        if (SUCCEEDED(Context->FpcTee.GetSensorInfo(&taInfo,
-                                                    sizeof(taInfo)))) {
-            info->Width = taInfo.Width;
-            info->Height = taInfo.Height;
+        tzHr = Context->FpcTee.GetSensorInfo(&taInfo, sizeof(taInfo));
+        if (FAILED(tzHr)) {
+            return HrToNt(tzHr);
         }
+        info->Width = taInfo.Width;
+        info->Height = taInfo.Height;
 
         *Information = sizeof(BFP_SENSOR_INFO);
-    return STATUS_SUCCESS;
         return STATUS_SUCCESS;
     }
 
@@ -816,16 +993,24 @@ FpcControlUnit(
         }
 
         UNREFERENCED_PARAMETER(begin);   // subfactor recorded by the engine
-
-        tzHr = Context->FpcTee.BeginEnrol();
+        if (Context->EnrollmentActive || begin->PayloadSize != sizeof(*begin)) {
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        tzHr = Context->FpcTee.LoadEmptyDatabase();
+        if (SUCCEEDED(tzHr)) { tzHr = Context->FpcTee.BeginEnrol(); }
         if (FAILED(tzHr)) {
             TraceEvents(TRACE_LEVEL_ERROR,
                         BIOMETRIC_TRACE_DEVICE,
                         "%!FUNC! begin enrol failed %!hresult!",
                         tzHr);
+            FpcDisconnectTrustzone(Context);
             return HrToNt(tzHr);
         }
 
+        Context->EnrollmentActive = TRUE;
+        Context->EnrollmentComplete = FALSE;
+        Context->EnrollmentFinalized = FALSE;
+        Context->EnrollmentRemaining = 0;
         return STATUS_SUCCESS;
     }
 
@@ -838,8 +1023,28 @@ FpcControlUnit(
             OutputBufferLength < sizeof(BFP_ENROLL_STATUS)) {
             return STATUS_INVALID_PARAMETER;
         }
+        if (InputBufferLength != sizeof(BFP_CAPTURE_TOKEN) || inputBuffer == NULL ||
+            !Context->EnrollmentActive || Context->EnrollmentComplete ||
+            !Context->CaptureReady ||
+            (Context->CaptureToken.Purpose & WINBIO_PURPOSE_ENROLL) == 0 ||
+            memcmp(inputBuffer, &Context->CaptureToken, sizeof(Context->CaptureToken)) != 0) {
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        Context->CaptureReady = FALSE;
 
         tzHr = Context->FpcTee.Enrol(&taStatus, &remaining);
+        FpcTraceStatus("EnrolTaResult", taStatus, tzHr);
+        if (SUCCEEDED(tzHr) && taStatus == FPC_STATUS_ENROLL_TOO_SIMILAR &&
+            remaining == Context->EnrollmentRemaining) {
+            tzHr = WINBIO_E_BAD_CAPTURE;
+        }
+        if (tzHr == WINBIO_E_BAD_CAPTURE) {
+            RtlZeroMemory(enrollStatus, sizeof(*enrollStatus));
+            enrollStatus->PayloadSize = sizeof(*enrollStatus);
+            enrollStatus->WinBioHresult = tzHr;
+            *Information = sizeof(*enrollStatus);
+            return STATUS_SUCCESS;
+        }
         if (FAILED(tzHr)) {
             TraceEvents(TRACE_LEVEL_ERROR,
                         BIOMETRIC_TRACE_DEVICE,
@@ -851,48 +1056,53 @@ FpcControlUnit(
         RtlZeroMemory(enrollStatus, sizeof(*enrollStatus));
         enrollStatus->PayloadSize = sizeof(BFP_ENROLL_STATUS);
         enrollStatus->Remaining = remaining;
+        Context->EnrollmentRemaining = remaining;
+        Context->EnrollmentComplete = remaining == 0;
+        FpcTraceStatus("EnrolProgress", S_OK, remaining);
 
         *Information = sizeof(BFP_ENROLL_STATUS);
-    return STATUS_SUCCESS;
         return STATUS_SUCCESS;
     }
 
     case IOCTL_BFP_COMMIT_ENROLL: {
-        PBFP_ENROLL_COMMIT commit = (PBFP_ENROLL_COMMIT)outputBuffer;
-
         if (outputBuffer == NULL ||
-            OutputBufferLength < sizeof(BFP_ENROLL_COMMIT)) {
+            OutputBufferLength < sizeof(BFP_ENROLL_COMMIT) + BFP_MAX_DATABASE_BYTES) {
             return STATUS_INVALID_PARAMETER;
         }
-
-        RtlZeroMemory(commit, sizeof(*commit));
-        commit->PayloadSize = sizeof(BFP_ENROLL_COMMIT);
-
-        tzHr = Context->FpcTee.EndEnrol(&commit->TemplateId,
-                                        &commit->FingerId);
-        if (FAILED(tzHr)) {
-            TraceEvents(TRACE_LEVEL_ERROR,
-                        BIOMETRIC_TRACE_DEVICE,
-                        "%!FUNC! enrol commit failed %!hresult!",
-                        tzHr);
-            return HrToNt(tzHr);
+        if (!Context->EnrollmentActive || !Context->EnrollmentComplete) {
+            return STATUS_INVALID_DEVICE_STATE;
         }
-
-        TraceEvents(TRACE_LEVEL_INFORMATION,
-                    BIOMETRIC_TRACE_DEVICE,
-                    "%!FUNC! enrollment committed, template %u finger %u",
-                    commit->TemplateId, commit->FingerId);
-
-        *Information = sizeof(BFP_ENROLL_COMMIT);
-    return STATUS_SUCCESS;
-        return STATUS_SUCCESS;
+        BFP_ENROLL_COMMIT commit = {};
+        UCHAR *database = NULL;
+        ULONG databaseBytes = 0;
+        tzHr = Context->FpcTee.EndEnrol(&commit.TemplateId, &commit.FingerId);
+        if (SUCCEEDED(tzHr)) {
+            tzHr = Context->FpcTee.ExportDatabase(&database, &databaseBytes);
+            commit.DatabaseBytes = databaseBytes;
+        }
+        if (SUCCEEDED(tzHr)) {
+            commit.PayloadSize = sizeof(commit) + commit.DatabaseBytes;
+            CopyMemory(outputBuffer, &commit, sizeof(commit));
+            CopyMemory((UCHAR *)outputBuffer + sizeof(commit), database, commit.DatabaseBytes);
+            *Information = commit.PayloadSize;
+        }
+        if (database != NULL) {
+            SecureZeroMemory(database, commit.DatabaseBytes);
+            HeapFree(GetProcessHeap(), 0, database);
+        }
+        if (SUCCEEDED(tzHr)) {
+            Context->EnrollmentActive = FALSE;
+            Context->EnrollmentComplete = FALSE;
+            Context->EnrollmentFinalized = TRUE;
+            Context->CaptureReady = TRUE;
+        } else {
+            FpcDisconnectTrustzone(Context);
+        }
+        return HrToNt(tzHr);
     }
 
     case IOCTL_BFP_DISCARD_ENROLL:
-        //
-        // Nothing is durable before the commit, so dropping the
-        // collection is a driver-side state reset only.
-        //
+        FpcDisconnectTrustzone(Context);
         return STATUS_SUCCESS;
 
     case IOCTL_BFP_IDENTIFY: {
@@ -903,25 +1113,64 @@ FpcControlUnit(
             OutputBufferLength < sizeof(BFP_IDENTIFY_RESULT)) {
             return STATUS_INVALID_PARAMETER;
         }
-
-        RtlZeroMemory(result, sizeof(*result));
-        result->PayloadSize = sizeof(BFP_IDENTIFY_RESULT);
-
-        tzHr = Context->FpcTee.Identify(&taStatus,
-                                        &result->FingerId,
-                                        &result->TemplateId);
-        if (FAILED(tzHr)) {
-            TraceEvents(TRACE_LEVEL_ERROR,
-                        BIOMETRIC_TRACE_DEVICE,
-                        "%!FUNC! identify failed %!hresult! status %d",
-                        tzHr, taStatus);
-            return HrToNt(tzHr);
+        if (InputBufferLength < sizeof(BFP_MATCH_REQUEST) || inputBuffer == NULL ||
+            !Context->CaptureReady ||
+            memcmp(inputBuffer, &Context->CaptureToken, sizeof(Context->CaptureToken)) != 0) {
+            return STATUS_INVALID_DEVICE_STATE;
         }
-
-        result->Matched = (result->FingerId != 0) ? 1 : 0;
-
+        BFP_MATCH_REQUEST match;
+        CopyMemory(&match, inputBuffer, sizeof(match));
+        if (match.CandidateCount == 0 || match.CandidateCount > BFP_MAX_CANDIDATES ||
+            InputBufferLength > BFP_MAX_DATABASE_BYTES || Context->EnrollmentActive) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        if ((match.Token.Purpose & (WINBIO_PURPOSE_VERIFY | WINBIO_PURPOSE_IDENTIFY)) == 0 &&
+            !((match.Token.Purpose & WINBIO_PURPOSE_ENROLL) != 0 && Context->EnrollmentFinalized)) {
+            return STATUS_INVALID_DEVICE_STATE;
+        }
+        const UCHAR *cursor = (const UCHAR *)inputBuffer + sizeof(match);
+        SIZE_T remainingBytes = InputBufferLength - sizeof(match);
+        for (ULONG index = 0; index < match.CandidateCount; ++index) {
+            if (remainingBytes < sizeof(BFP_MATCH_CANDIDATE)) { return STATUS_INVALID_PARAMETER; }
+            BFP_MATCH_CANDIDATE candidate;
+            CopyMemory(&candidate, cursor, sizeof(candidate));
+            cursor += sizeof(candidate);
+            remainingBytes -= sizeof(candidate);
+            if (candidate.DatabaseBytes == 0 || candidate.DatabaseBytes > remainingBytes) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            cursor += candidate.DatabaseBytes;
+            remainingBytes -= candidate.DatabaseBytes;
+        }
+        if (remainingBytes != 0) { return STATUS_INVALID_PARAMETER; }
+        Context->CaptureReady = FALSE;
+        BFP_IDENTIFY_RESULT identified = {};
+        identified.PayloadSize = sizeof(identified);
+        cursor = (const UCHAR *)inputBuffer + sizeof(match);
+        for (ULONG index = 0; index < match.CandidateCount; ++index) {
+            if (WaitForSingleObject(Context->StopEvent, 0) == WAIT_OBJECT_0) {
+                return STATUS_CANCELLED;
+            }
+            BFP_MATCH_CANDIDATE candidate;
+            CopyMemory(&candidate, cursor, sizeof(candidate));
+            cursor += sizeof(candidate);
+            tzHr = Context->FpcTee.ImportDatabase(cursor, candidate.DatabaseBytes);
+            cursor += candidate.DatabaseBytes;
+            if (FAILED(tzHr)) { return HrToNt(tzHr); }
+            UINT32 fingerId = 0;
+            UINT32 templateId = 0;
+            tzHr = Context->FpcTee.Identify(&taStatus, &fingerId, &templateId);
+            if (FAILED(tzHr)) { return HrToNt(tzHr); }
+            if (fingerId != 0 && fingerId == candidate.FingerId) {
+                if (identified.Matched != 0) { return STATUS_DATA_ERROR; }
+                identified.Matched = 1;
+                identified.CandidateIndex = index;
+                identified.FingerId = fingerId;
+                identified.TemplateId = templateId;
+            }
+        }
+        CopyMemory(result, &identified, sizeof(identified));
         *Information = sizeof(BFP_IDENTIFY_RESULT);
-    return STATUS_SUCCESS;
         return STATUS_SUCCESS;
     }
 
