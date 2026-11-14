@@ -70,6 +70,14 @@ class TzSecureChannel
         _Out_ ULONG *Bytes
     );
 
+    HRESULT
+    CreateEnrollmentAuthToken(
+        _In_ UINT64 Challenge,
+        _Out_writes_bytes_(Capacity) UCHAR *Token,
+        _In_ ULONG Capacity,
+        _Out_ ULONG *Bytes
+    );
+
     BOOL
     Connected() const
     {

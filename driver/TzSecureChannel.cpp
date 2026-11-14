@@ -20,6 +20,14 @@
 
 #include "TzSecureChannel.h"
 
+extern "C" BOOLEAN NTAPI
+SystemFunction036(
+    _Out_writes_bytes_(RandomBufferLength) PVOID RandomBuffer,
+    _In_ ULONG RandomBufferLength
+);
+
+#define RtlGenRandom SystemFunction036
+
 //
 // 41C66D2A-A9F1-40CA-A329-AE096C03EE68
 //
@@ -70,6 +78,30 @@ DEFINE_GUID(
 
 namespace
 {
+
+#define GATEKEEPER_ENROLL_COMMAND 0x1001u
+#define GATEKEEPER_VERIFY_COMMAND 0x1002u
+#define GATEKEEPER_DELETE_USER_COMMAND 0x1003u
+#define GATEKEEPER_CREDENTIAL_BYTES 32u
+#define GATEKEEPER_AUTH_TOKEN_BYTES 69u
+
+VOID
+StoreUint32(
+    _Out_writes_bytes_(sizeof(UINT32)) UCHAR *Buffer,
+    _In_ UINT32 Value
+)
+{
+    CopyMemory(Buffer, &Value, sizeof(Value));
+}
+
+VOID
+StoreUint64(
+    _Out_writes_bytes_(sizeof(UINT64)) UCHAR *Buffer,
+    _In_ UINT64 Value
+)
+{
+    CopyMemory(Buffer, &Value, sizeof(Value));
+}
 
 HRESULT
 FindInterfacePath(
@@ -128,6 +160,138 @@ FindInterfacePath(
 
     SetupDiDestroyDeviceInfoList(set);
     return found;
+}
+
+HRESULT
+OpenKeymasterService(
+    _Out_ HANDLE *Service
+)
+{
+    if (Service == NULL)
+    {
+        return E_INVALIDARG;
+    }
+    *Service = INVALID_HANDLE_VALUE;
+
+    WCHAR path[512];
+    HRESULT hr = FindInterfacePath(TZ_KEYMASTER_SERVICE, path, ARRAYSIZE(path));
+    FpcTraceStatus("GatekeeperServiceEnumerate", hr);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    HANDLE service = CreateFileW(
+        path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING,
+        0, NULL
+    );
+    if (service == INVALID_HANDLE_VALUE)
+    {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+        FpcTraceStatus("GatekeeperServiceOpen", hr);
+        return hr;
+    }
+    FpcTraceStatus("GatekeeperServiceOpen", S_OK);
+
+    TR_SERVICE_INFORMATION information = {};
+    DWORD done = 0;
+    if (!DeviceIoControl(
+            service, IOCTL_TR_SERVICE_QUERY, NULL, 0, &information, sizeof(information), &done, NULL
+        ))
+    {
+        hr = HRESULT_FROM_WIN32(GetLastError());
+    }
+    else if (done != sizeof(information) ||
+             information.InterfaceVersion != TRUSTED_RUNTIME_INTERFACE_VERSION ||
+             information.ServiceMajorVersion != 1 || information.ServiceMinorVersion != 0)
+    {
+        hr = HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
+    }
+    FpcTraceStatus("GatekeeperServiceQuery", hr);
+    if (FAILED(hr))
+    {
+        CloseHandle(service);
+        return hr;
+    }
+
+    *Service = service;
+    return S_OK;
+}
+
+HRESULT
+SendKeymasterCommand(
+    _In_ HANDLE Service,
+    _In_reads_bytes_(RequestBytes) const UCHAR *Request,
+    _In_ ULONG RequestBytes,
+    _Out_writes_bytes_(ReplyCapacity) UCHAR *Reply,
+    _In_ ULONG ReplyCapacity,
+    _In_ ULONG MinimumReplyBytes,
+    _Out_ ULONG *ReplyBytes
+)
+{
+    if (Service == INVALID_HANDLE_VALUE || Request == NULL || RequestBytes == 0 || Reply == NULL ||
+        ReplyCapacity < MinimumReplyBytes || ReplyBytes == NULL)
+    {
+        return E_INVALIDARG;
+    }
+    *ReplyBytes = 0;
+    SecureZeroMemory(Reply, ReplyCapacity);
+
+    TR_SERVICE_REQUEST execute = {};
+    execute.InterfaceVersion = TRUSTED_RUNTIME_INTERFACE_VERSION;
+    execute.ServiceMajorVersion = 1;
+    execute.FunctionCode = 0;
+    execute.InputBuffer = (PVOID)Request;
+    execute.InputBufferSize = RequestBytes;
+    execute.OutputBuffer = Reply;
+    execute.OutputBufferSize = ReplyCapacity;
+    TR_SERVICE_REQUEST_RESPONSE response = {};
+    DWORD done = 0;
+    if (!DeviceIoControl(
+            Service, IOCTL_TR_EXECUTE_FUNCTION, &execute, sizeof(execute), &response,
+            sizeof(response), &done, NULL
+        ))
+    {
+        return HRESULT_FROM_WIN32(GetLastError());
+    }
+    if (done != sizeof(response) ||
+        response.InterfaceVersion != TRUSTED_RUNTIME_INTERFACE_VERSION ||
+        response.BytesWritten < MinimumReplyBytes || response.BytesWritten > ReplyCapacity)
+    {
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    *ReplyBytes = (ULONG)response.BytesWritten;
+    return S_OK;
+}
+
+HRESULT
+DeleteGatekeeperUser(
+    _In_ HANDLE Service,
+    _In_ UINT32 UserId
+)
+{
+    UCHAR request[8] = {};
+    UCHAR reply[16] = {};
+    StoreUint32(request, GATEKEEPER_DELETE_USER_COMMAND);
+    StoreUint32(request + 4, UserId);
+    ULONG replyBytes = 0;
+    HRESULT hr = SendKeymasterCommand(
+        Service, request, sizeof(request), reply, sizeof(reply), sizeof(INT32), &replyBytes
+    );
+    FpcTraceStatus("GatekeeperDeleteSend", hr, replyBytes);
+    if (SUCCEEDED(hr))
+    {
+        INT32 result = -1;
+        CopyMemory(&result, reply, sizeof(result));
+        FpcTraceStatus("GatekeeperDeleteResult", result);
+        if (result != 0)
+        {
+            hr = E_FAIL;
+        }
+    }
+    SecureZeroMemory(reply, sizeof(reply));
+    SecureZeroMemory(request, sizeof(request));
+    return hr;
 }
 
 } // unnamed namespace
@@ -508,6 +672,150 @@ TzSecureChannel::GetHardwareAuthKey(
 
     SecureZeroMemory(reply, sizeof(reply));
     SecureZeroMemory(request, sizeof(request));
+    CloseHandle(keymaster);
+    return hr;
+}
+
+HRESULT
+TzSecureChannel::CreateEnrollmentAuthToken(
+    _In_ UINT64 Challenge,
+    _Out_writes_bytes_(Capacity) UCHAR *Token,
+    _In_ ULONG Capacity,
+    _Out_ ULONG *Bytes
+)
+{
+    if (Token == NULL || Capacity < GATEKEEPER_AUTH_TOKEN_BYTES || Bytes == NULL || Challenge == 0)
+    {
+        return E_INVALIDARG;
+    }
+    SecureZeroMemory(Token, Capacity);
+    *Bytes = 0;
+    if (!Connected())
+    {
+        return E_NOT_VALID_STATE;
+    }
+
+    HANDLE keymaster = INVALID_HANDLE_VALUE;
+    HRESULT hr = OpenKeymasterService(&keymaster);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    UCHAR credential[GATEKEEPER_CREDENTIAL_BYTES] = {};
+    UCHAR passwordHandle[512] = {};
+    UCHAR request[1024] = {};
+    UCHAR reply[0x1000] = {};
+    UINT32 temporaryUser = 0;
+    BOOLEAN enrolled = FALSE;
+    do
+    {
+        if (!RtlGenRandom(credential, sizeof(credential)))
+        {
+            hr = E_FAIL;
+            break;
+        }
+        UINT32 randomUser = 0;
+        CopyMemory(&randomUser, credential, sizeof(randomUser));
+        temporaryUser = 0x70000000u | (randomUser & 0x0fffffffu);
+
+        StoreUint32(request, GATEKEEPER_ENROLL_COMMAND);
+        StoreUint32(request + 4, temporaryUser);
+        StoreUint32(request + 24, 32);
+        StoreUint32(request + 28, sizeof(credential));
+        CopyMemory(request + 32, credential, sizeof(credential));
+        ULONG replyBytes = 0;
+        hr = SendKeymasterCommand(
+            keymaster, request, 32 + sizeof(credential), reply, sizeof(reply), 12, &replyBytes
+        );
+        FpcTraceStatus("GatekeeperEnrollSend", hr, replyBytes);
+        if (FAILED(hr))
+        {
+            break;
+        }
+
+        INT32 result = -1;
+        UINT32 offset = 0;
+        UINT32 handleBytes = 0;
+        CopyMemory(&result, reply, sizeof(result));
+        CopyMemory(&offset, reply + 4, sizeof(offset));
+        CopyMemory(&handleBytes, reply + 8, sizeof(handleBytes));
+        FpcTraceStatus("GatekeeperEnrollResult", result, handleBytes);
+        if (result != 0)
+        {
+            hr = E_FAIL;
+            break;
+        }
+        enrolled = TRUE;
+        if (offset < 12 || offset > replyBytes || handleBytes == 0 ||
+            handleBytes > replyBytes - offset || handleBytes > sizeof(passwordHandle))
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            break;
+        }
+        CopyMemory(passwordHandle, reply + offset, handleBytes);
+
+        SecureZeroMemory(request, sizeof(request));
+        SecureZeroMemory(reply, sizeof(reply));
+        StoreUint32(request, GATEKEEPER_VERIFY_COMMAND);
+        StoreUint32(request + 4, temporaryUser);
+        StoreUint64(request + 8, Challenge);
+        StoreUint32(request + 16, 32);
+        StoreUint32(request + 20, handleBytes);
+        StoreUint32(request + 24, 32 + handleBytes);
+        StoreUint32(request + 28, sizeof(credential));
+        CopyMemory(request + 32, passwordHandle, handleBytes);
+        CopyMemory(request + 32 + handleBytes, credential, sizeof(credential));
+        hr = SendKeymasterCommand(
+            keymaster, request, 32 + handleBytes + sizeof(credential), reply, sizeof(reply), 12,
+            &replyBytes
+        );
+        FpcTraceStatus("GatekeeperVerifySend", hr, replyBytes);
+        if (FAILED(hr))
+        {
+            break;
+        }
+
+        result = -1;
+        offset = 0;
+        UINT32 tokenBytes = 0;
+        CopyMemory(&result, reply, sizeof(result));
+        CopyMemory(&offset, reply + 4, sizeof(offset));
+        CopyMemory(&tokenBytes, reply + 8, sizeof(tokenBytes));
+        FpcTraceStatus("GatekeeperVerifyResult", result, tokenBytes);
+        if (result != 0)
+        {
+            hr = E_ACCESSDENIED;
+            break;
+        }
+        if (offset < 12 || offset > replyBytes || tokenBytes != GATEKEEPER_AUTH_TOKEN_BYTES ||
+            tokenBytes > replyBytes - offset || tokenBytes > Capacity)
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            break;
+        }
+        CopyMemory(Token, reply + offset, tokenBytes);
+        *Bytes = tokenBytes;
+    } while (FALSE);
+
+    if (enrolled)
+    {
+        HRESULT deleteHr = DeleteGatekeeperUser(keymaster, temporaryUser);
+        FpcTraceStatus("GatekeeperUserDelete", deleteHr);
+        if (SUCCEEDED(hr))
+        {
+            hr = deleteHr;
+        }
+    }
+    if (FAILED(hr))
+    {
+        SecureZeroMemory(Token, Capacity);
+        *Bytes = 0;
+    }
+    SecureZeroMemory(reply, sizeof(reply));
+    SecureZeroMemory(request, sizeof(request));
+    SecureZeroMemory(passwordHandle, sizeof(passwordHandle));
+    SecureZeroMemory(credential, sizeof(credential));
     CloseHandle(keymaster);
     return hr;
 }
