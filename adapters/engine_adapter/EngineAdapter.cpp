@@ -44,6 +44,27 @@ NOTES:
 #include "winbio_adapter.h"
 #include "..\..\driver\inc\FpcVendor.h"
 #include "EngineAdapter.h"
+#include <TraceLoggingProvider.h>
+
+TRACELOGGING_DEFINE_PROVIDER(
+    g_FpcEngineTraceProvider,
+    "WinFPC.Driver",
+    (0x45c0544e, 0x8a86, 0x40c6, 0x9a, 0x63, 0x0c, 0xb8, 0x39, 0x30, 0x26, 0x90)
+);
+
+static HRESULT
+FpcTraceEngineResult(
+    _In_z_ PCSTR Stage,
+    _In_ HRESULT Result,
+    _In_ ULONG Detail = 0
+)
+{
+    TraceLoggingWrite(
+        g_FpcEngineTraceProvider, "Status", TraceLoggingLevel(4), TraceLoggingString(Stage, "Stage"),
+        TraceLoggingHexInt32(Result, "Result"), TraceLoggingUInt32(Detail, "Detail")
+    );
+    return Result;
+}
 
 //
 // WinFPC: vendor command channel shared with the WBDI driver.
@@ -513,9 +534,16 @@ DllMain(
 )
 {
     UNREFERENCED_PARAMETER(ModuleHandle);
-    UNREFERENCED_PARAMETER(ReasonForCall);
     UNREFERENCED_PARAMETER(Reserved);
 
+    if (ReasonForCall == DLL_PROCESS_ATTACH)
+    {
+        TraceLoggingRegister(g_FpcEngineTraceProvider);
+    }
+    else if (ReasonForCall == DLL_PROCESS_DETACH)
+    {
+        TraceLoggingUnregister(g_FpcEngineTraceProvider);
+    }
     return TRUE;
 }
 //-----------------------------------------------------------------------------
@@ -708,19 +736,16 @@ EngineAdapterAcceptSampleHint(
     _Out_ PSIZE_T SampleHint
 )
 {
-    UNREFERENCED_PARAMETER(Pipeline);
-
     if (SampleHint == NULL)
     {
         return E_INVALIDARG;
     }
-
-    //
-    // One press per capture on this sensor.
-    //
-
-    *SampleHint = 1;
-    return S_OK;
+    *SampleHint = 0;
+    if (Pipeline == NULL || Pipeline->EngineContext == NULL)
+    {
+        return E_INVALIDARG;
+    }
+    return FpcTraceEngineResult("EngineSampleHint", E_NOTIMPL);
 }
 //-----------------------------------------------------------------------------
 
@@ -946,7 +971,7 @@ EngineAdapterCreateEnrollment(
     RtlZeroMemory(context, sizeof(WINIBIO_ENGINE_CONTEXT));
     context->EnrollmentActive = TRUE;
     context->Remaining = 1; // until the first update reports the real count
-    return S_OK;
+    return FpcTraceEngineResult("EngineBeginEnrollment", S_OK);
 }
 //-----------------------------------------------------------------------------
 
@@ -975,7 +1000,7 @@ EngineAdapterUpdateEnrollment(
     if (!context->EnrollmentActive || !context->SampleReady ||
         (context->CaptureToken.Purpose & WINBIO_PURPOSE_ENROLL) == 0)
     {
-        return WINBIO_E_INVALID_DEVICE_STATE;
+        return FpcTraceEngineResult("EngineUpdateEnrollment", WINBIO_E_INVALID_DEVICE_STATE);
     }
     context->SampleReady = FALSE;
     hr = SendVendorIoctl(
@@ -984,7 +1009,7 @@ EngineAdapterUpdateEnrollment(
     );
     if (FAILED(hr))
     {
-        return hr;
+        return FpcTraceEngineResult("EngineUpdateEnrollment", hr);
     }
     if (FAILED(status.WinBioHresult))
     {
@@ -992,11 +1017,14 @@ EngineAdapterUpdateEnrollment(
         {
             *RejectDetail = WINBIO_FP_POOR_QUALITY;
         }
-        return status.WinBioHresult;
+        return FpcTraceEngineResult("EngineUpdateEnrollment", status.WinBioHresult);
     }
 
     context->Remaining = status.Remaining;
-    return context->Remaining == 0 ? S_OK : WINBIO_I_MORE_DATA;
+    return FpcTraceEngineResult(
+        "EngineUpdateEnrollment", context->Remaining == 0 ? S_OK : WINBIO_I_MORE_DATA,
+        context->Remaining
+    );
 }
 //-----------------------------------------------------------------------------
 
@@ -1028,9 +1056,12 @@ EngineAdapterGetEnrollmentStatus(
 
     if (!context->EnrollmentActive)
     {
-        return WINBIO_E_INVALID_DEVICE_STATE;
+        return FpcTraceEngineResult("EngineEnrollmentStatus", WINBIO_E_INVALID_DEVICE_STATE);
     }
-    return context->Remaining == 0 ? S_OK : WINBIO_I_MORE_DATA;
+    return FpcTraceEngineResult(
+        "EngineEnrollmentStatus", context->Remaining == 0 ? S_OK : WINBIO_I_MORE_DATA,
+        context->Remaining
+    );
 }
 //-----------------------------------------------------------------------------
 
@@ -1055,7 +1086,7 @@ EngineAdapterGetEnrollmentHash(
 
     *HashValue = NULL;
     *HashSize = 0;
-    return S_OK;
+    return FpcTraceEngineResult("EngineEnrollmentHash", E_NOTIMPL);
 }
 //-----------------------------------------------------------------------------
 
@@ -1084,25 +1115,26 @@ EngineAdapterCheckForDuplicate(
     //
 
     PWINIBIO_ENGINE_CONTEXT context = (PWINIBIO_ENGINE_CONTEXT)Pipeline->EngineContext;
+    FpcTraceEngineResult("EngineDuplicateCheckEnter", S_OK, context->Remaining);
     if (context->DuplicateChecked)
     {
-        return S_OK;
+        return FpcTraceEngineResult("EngineDuplicateCheck", S_OK);
     }
     HRESULT hr = FinalizeEnrollment(Pipeline);
     if (FAILED(hr))
     {
-        return hr;
+        return FpcTraceEngineResult("EngineDuplicateFinalize", hr, context->Remaining);
     }
     if (!context->SampleReady)
     {
-        return WINBIO_E_NO_CAPTURE_DATA;
+        return FpcTraceEngineResult("EngineDuplicateCheck", WINBIO_E_NO_CAPTURE_DATA);
     }
     context->SampleReady = FALSE;
     hr = MatchStoredRecords(
         Pipeline, &context->CaptureToken, NULL, WINBIO_SUBTYPE_ANY, Identity, SubFactor, Duplicate
     );
     context->DuplicateChecked = SUCCEEDED(hr) && !*Duplicate;
-    return hr;
+    return FpcTraceEngineResult("EngineDuplicateCheck", hr);
 }
 //-----------------------------------------------------------------------------
 
@@ -1135,7 +1167,9 @@ EngineAdapterCommitEnrollment(
         context->EnrollmentBlob == NULL ||
         context->EnrollmentBlobBytes <= sizeof(BFP_ENROLL_COMMIT))
     {
-        return WINBIO_E_INVALID_DEVICE_STATE;
+        return FpcTraceEngineResult(
+            "EngineCommitEnrollment", WINBIO_E_INVALID_DEVICE_STATE, context->Remaining
+        );
     }
 
     //
@@ -1164,7 +1198,7 @@ EngineAdapterCommitEnrollment(
         context->EnrollmentActive = FALSE;
         SendVendorIoctl(Pipeline, IOCTL_BFP_DISCARD_ENROLL, NULL, 0, NULL, 0, NULL);
     }
-    return hr;
+    return FpcTraceEngineResult("EngineCommitEnrollment", hr);
 }
 //-----------------------------------------------------------------------------
 
@@ -1181,12 +1215,13 @@ EngineAdapterDiscardEnrollment(
         return E_INVALIDARG;
     }
     context = (PWINIBIO_ENGINE_CONTEXT)Pipeline->EngineContext;
+    const DWORD remaining = context->Remaining;
 
     hr = SendVendorIoctl(Pipeline, IOCTL_BFP_DISCARD_ENROLL, NULL, 0, NULL, 0, NULL);
 
     ReleaseEnrollmentData(context);
     SecureZeroMemory(context, sizeof(WINIBIO_ENGINE_CONTEXT));
-    return hr;
+    return FpcTraceEngineResult("EngineDiscardEnrollment", hr, remaining);
 }
 //-----------------------------------------------------------------------------
 
