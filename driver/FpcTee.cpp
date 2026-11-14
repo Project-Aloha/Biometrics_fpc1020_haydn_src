@@ -234,6 +234,10 @@ FpcTee::Enrol(
     case FPC_STATUS_ENROLL_LOW_COVERAGE:
     case FPC_STATUS_ENROLL_LOW_QUALITY:
     case FPC_STATUS_ENROLL_LOW_MOBILITY:
+        if (Remaining != NULL)
+        {
+            *Remaining = out;
+        }
         return WINBIO_E_BAD_CAPTURE;
     default:
         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);

@@ -1160,6 +1160,10 @@ FpcControlUnit(
         {
             tzHr = WINBIO_E_BAD_CAPTURE;
         }
+        if (SUCCEEDED(tzHr) || tzHr == WINBIO_E_BAD_CAPTURE)
+        {
+            Context->EnrollmentRemaining = remaining;
+        }
         if (tzHr == WINBIO_E_BAD_CAPTURE)
         {
             RtlZeroMemory(enrollStatus, sizeof(*enrollStatus));
@@ -1180,7 +1184,6 @@ FpcControlUnit(
         RtlZeroMemory(enrollStatus, sizeof(*enrollStatus));
         enrollStatus->PayloadSize = sizeof(BFP_ENROLL_STATUS);
         enrollStatus->Remaining = remaining;
-        Context->EnrollmentRemaining = remaining;
         Context->EnrollmentComplete = taStatus == FPC_ERROR_NONE;
         FpcTraceStatus("EnrolProgress", S_OK, remaining);
 
@@ -1277,7 +1280,8 @@ FpcControlUnit(
             CopyMemory(&candidate, cursor, sizeof(candidate));
             cursor += sizeof(candidate);
             remainingBytes -= sizeof(candidate);
-            if (candidate.DatabaseBytes == 0 || candidate.DatabaseBytes > remainingBytes)
+            if (candidate.FingerId == 0 || candidate.DatabaseBytes == 0 ||
+                candidate.DatabaseBytes > remainingBytes)
             {
                 return STATUS_INVALID_PARAMETER;
             }
@@ -1313,6 +1317,11 @@ FpcControlUnit(
             if (FAILED(tzHr))
             {
                 return HrToNt(tzHr);
+            }
+            if (fingerId != 0 &&
+                (fingerId != candidate.FingerId || templateId != candidate.FingerId))
+            {
+                return STATUS_DATA_ERROR;
             }
             if (fingerId != 0 && fingerId == candidate.FingerId)
             {
