@@ -961,7 +961,7 @@ EngineAdapterUpdateEnrollment(
     }
 
     context->Remaining = status.Remaining;
-    return S_OK;
+    return context->Remaining == 0 ? S_OK : WINBIO_I_MORE_DATA;
 }
 //-----------------------------------------------------------------------------
 
