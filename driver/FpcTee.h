@@ -54,6 +54,7 @@
 #define FPC_TEE_GROUP_SENSOR 0x0a
 #define FPC_TEE_GROUP_BIO 0x0b
 #define FPC_TEE_GROUP_TA_INFO 0x0c
+#define FPC_TEE_GROUP_HW_AUTH 3
 
 //
 // Payload sizes follow the Android HAL shared-buffer sizing: the message
@@ -81,6 +82,8 @@ class FpcTee
     BioInit();
     HRESULT
     InitHardwareAuth();
+    HRESULT
+    AuthorizeEnrollment();
     HRESULT
     CheckStatus();
 

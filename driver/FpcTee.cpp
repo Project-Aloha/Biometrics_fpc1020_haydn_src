@@ -150,6 +150,43 @@ FpcTee::InitHardwareAuth()
 }
 
 HRESULT
+FpcTee::AuthorizeEnrollment()
+{
+    if (!IsAttached())
+    {
+        return E_NOT_VALID_STATE;
+    }
+
+    UINT64 challenge = 0;
+    HRESULT hr = Exchange(FPC_TEE_GROUP_HW_AUTH, 2, NULL, 0, &challenge, sizeof(challenge), NULL);
+    FpcTraceStatus("HardwareAuthChallenge", hr);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+
+    UCHAR token[69] = {};
+    ULONG tokenBytes = 0;
+    hr = m_Channel->CreateEnrollmentAuthToken(challenge, token, sizeof(token), &tokenBytes);
+    FpcTraceStatus("HardwareAuthToken", hr, tokenBytes);
+    if (SUCCEEDED(hr))
+    {
+        if (tokenBytes != sizeof(token))
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        else
+        {
+            hr = Exchange(FPC_TEE_GROUP_HW_AUTH, 3, token, tokenBytes, NULL, 0, NULL);
+            FpcTraceStatus("HardwareAuthAuthorize", hr);
+        }
+    }
+    SecureZeroMemory(token, sizeof(token));
+    challenge = 0;
+    return hr;
+}
+
+HRESULT
 FpcTee::GetSensorInfo(
     _Out_writes_bytes_(OutLen) PVOID Info,
     _In_ ULONG OutLen

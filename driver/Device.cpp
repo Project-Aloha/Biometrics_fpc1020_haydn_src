@@ -1134,6 +1134,10 @@ FpcControlUnit(
         tzHr = Context->FpcTee.LoadEmptyDatabase();
         if (SUCCEEDED(tzHr))
         {
+            tzHr = Context->FpcTee.AuthorizeEnrollment();
+        }
+        if (SUCCEEDED(tzHr))
+        {
             tzHr = Context->FpcTee.BeginEnrol();
         }
         if (FAILED(tzHr))
