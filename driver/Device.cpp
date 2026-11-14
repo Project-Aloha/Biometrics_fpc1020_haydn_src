@@ -1057,7 +1057,7 @@ FpcControlUnit(
         enrollStatus->PayloadSize = sizeof(BFP_ENROLL_STATUS);
         enrollStatus->Remaining = remaining;
         Context->EnrollmentRemaining = remaining;
-        Context->EnrollmentComplete = remaining == 0;
+        Context->EnrollmentComplete = taStatus == FPC_ERROR_NONE;
         FpcTraceStatus("EnrolProgress", S_OK, remaining);
 
         *Information = sizeof(BFP_ENROLL_STATUS);

@@ -167,17 +167,25 @@ FpcTee::Enrol(_Out_opt_ INT32 *TaStatus, _Out_opt_ UINT32 *Remaining)
 {
     UINT32 out = 0;
     INT32 result = FPC_ERROR_IO;
+    if (Remaining != NULL) { *Remaining = 0; }
     HRESULT hr = Exchange(FPC_TEE_GROUP_BIO, 2, NULL, 0, &out, sizeof(out), &result);
     if (TaStatus != NULL) { *TaStatus = result; }
-    if (SUCCEEDED(hr) && Remaining != NULL) {
-        *Remaining = out;
-    }
-    if (SUCCEEDED(hr) && result != FPC_ERROR_NONE &&
-        result != FPC_STATUS_ENROLL_PROGRESS &&
-        result != FPC_STATUS_ENROLL_TOO_SIMILAR) {
+    if (FAILED(hr)) { return hr; }
+    switch (result) {
+    case FPC_ERROR_NONE:
+        return S_OK;
+    case FPC_STATUS_ENROLL_PROGRESS:
+    case FPC_STATUS_ENROLL_TOO_SIMILAR:
+        if (out == 0) { return HRESULT_FROM_WIN32(ERROR_INVALID_DATA); }
+        if (Remaining != NULL) { *Remaining = out; }
+        return S_OK;
+    case FPC_STATUS_ENROLL_LOW_COVERAGE:
+    case FPC_STATUS_ENROLL_LOW_QUALITY:
+    case FPC_STATUS_ENROLL_LOW_MOBILITY:
         return WINBIO_E_BAD_CAPTURE;
+    default:
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
-    return hr;
 }
 
 HRESULT
