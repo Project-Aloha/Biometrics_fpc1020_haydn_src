@@ -33,26 +33,27 @@ Environment:
 // Vendor codes sit in the WBDI vendor range (function codes 0x800+ of
 // the biometric device type).
 //
-#define IOCTL_BFP_GET_SENSOR_INFO \
+#define IOCTL_BFP_GET_SENSOR_INFO                                                                  \
     CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x800u, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_BFP_BEGIN_ENROLL \
+#define IOCTL_BFP_BEGIN_ENROLL                                                                     \
     CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x801u, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_BFP_UPDATE_ENROLL \
+#define IOCTL_BFP_UPDATE_ENROLL                                                                    \
     CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x802u, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_BFP_COMMIT_ENROLL \
+#define IOCTL_BFP_COMMIT_ENROLL                                                                    \
     CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x803u, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_BFP_DISCARD_ENROLL \
+#define IOCTL_BFP_DISCARD_ENROLL                                                                   \
     CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x804u, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_BFP_IDENTIFY \
-    CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x805u, METHOD_BUFFERED, FILE_ANY_ACCESS)
-#define IOCTL_BFP_VALIDATE_CAPTURE \
+#define IOCTL_BFP_IDENTIFY CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x805u, METHOD_BUFFERED, FILE_ANY_ACCESS)
+#define IOCTL_BFP_VALIDATE_CAPTURE                                                                 \
     CTL_CODE(FILE_DEVICE_BIOMETRIC, 0x806u, METHOD_BUFFERED, FILE_ANY_ACCESS)
 
 static const GUID BfpCaptureFormat =
     {0x9f3d2728, 0x06c5, 0x4615, {0x97, 0x84, 0x0d, 0x2e, 0x97, 0xd8, 0x73, 0x6b}};
 
 static inline BOOL
-BfpIsSupportedCaptureFlags(UCHAR Flags)
+BfpIsSupportedCaptureFlags(
+    UCHAR Flags
+)
 {
     const UCHAR dataType = Flags & ~WINBIO_DATA_FLAG_OPTION_MASK_PRESENT;
     return dataType == WINBIO_DATA_FLAG_RAW || dataType == WINBIO_DATA_FLAG_PROCESSED;
@@ -63,13 +64,15 @@ BfpIsSupportedCaptureFlags(UCHAR Flags)
 #define BFP_MAX_DATABASE_BYTES (16u * 1024u * 1024u)
 #define BFP_MAX_CANDIDATES 128u
 
-typedef struct _BFP_CAPTURE_TOKEN {
+typedef struct _BFP_CAPTURE_TOKEN
+{
     UINT32 PayloadSize;
     UINT32 Purpose;
     GUID Nonce;
 } BFP_CAPTURE_TOKEN, *PBFP_CAPTURE_TOKEN;
 
-typedef struct _BFP_CAPTURE_BIR {
+typedef struct _BFP_CAPTURE_BIR
+{
     WINBIO_BIR Bir;
     WINBIO_BIR_HEADER Header;
     BFP_CAPTURE_TOKEN Token;
@@ -79,7 +82,8 @@ typedef struct _BFP_CAPTURE_BIR {
 // IOCTL_BFP_GET_SENSOR_INFO - geometry and capacity of the sensor as
 // reported by the trustlet.
 //
-typedef struct _BFP_SENSOR_INFO {
+typedef struct _BFP_SENSOR_INFO
+{
     UINT32 PayloadSize;
     UINT32 Width;
     UINT32 Height;
@@ -89,7 +93,8 @@ typedef struct _BFP_SENSOR_INFO {
 //
 // IOCTL_BFP_BEGIN_ENROLL - start an enrollment collection.
 //
-typedef struct _BFP_BEGIN_ENROLL {
+typedef struct _BFP_BEGIN_ENROLL
+{
     UINT32 PayloadSize;
     UINT32 SubFactor;
 } BFP_BEGIN_ENROLL, *PBFP_BEGIN_ENROLL;
@@ -98,7 +103,8 @@ typedef struct _BFP_BEGIN_ENROLL {
 // IOCTL_BFP_UPDATE_ENROLL - enroll the frame captured by the most
 // recent WBDI capture. Remaining counts the presses still needed.
 //
-typedef struct _BFP_ENROLL_STATUS {
+typedef struct _BFP_ENROLL_STATUS
+{
     UINT32 PayloadSize;
     UINT32 Remaining;
     UINT32 TemplateId;
@@ -110,19 +116,22 @@ typedef struct _BFP_ENROLL_STATUS {
 // IOCTL_BFP_COMMIT_ENROLL - finalize the collection; the trustlet
 // returns the durable template identifier and the finger it stored.
 //
-typedef struct _BFP_ENROLL_COMMIT {
+typedef struct _BFP_ENROLL_COMMIT
+{
     UINT32 PayloadSize;
     UINT32 TemplateId;
     UINT32 FingerId;
     UINT32 DatabaseBytes;
 } BFP_ENROLL_COMMIT, *PBFP_ENROLL_COMMIT;
 
-typedef struct _BFP_MATCH_REQUEST {
+typedef struct _BFP_MATCH_REQUEST
+{
     BFP_CAPTURE_TOKEN Token;
     UINT32 CandidateCount;
 } BFP_MATCH_REQUEST, *PBFP_MATCH_REQUEST;
 
-typedef struct _BFP_MATCH_CANDIDATE {
+typedef struct _BFP_MATCH_CANDIDATE
+{
     UINT32 FingerId;
     UINT32 DatabaseBytes;
 } BFP_MATCH_CANDIDATE, *PBFP_MATCH_CANDIDATE;
@@ -131,9 +140,10 @@ typedef struct _BFP_MATCH_CANDIDATE {
 // IOCTL_BFP_IDENTIFY - match the frame captured by the most recent WBDI
 // capture against the enrolled set.
 //
-typedef struct _BFP_IDENTIFY_RESULT {
+typedef struct _BFP_IDENTIFY_RESULT
+{
     UINT32 PayloadSize;
-    UINT32 Matched;      // 0 = no match
+    UINT32 Matched; // 0 = no match
     UINT32 FingerId;
     UINT32 TemplateId;
     UINT32 CandidateIndex;
@@ -144,7 +154,8 @@ typedef struct _BFP_IDENTIFY_RESULT {
 // database alongside each enrolled account. The finger id doubles as
 // the index vector element for content queries.
 //
-typedef struct _BFP_ENROLLMENT_RECORD {
+typedef struct _BFP_ENROLLMENT_RECORD
+{
     UINT32 TemplateId;
     UINT32 FingerId;
 } BFP_ENROLLMENT_RECORD, *PBFP_ENROLLMENT_RECORD;

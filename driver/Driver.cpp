@@ -24,31 +24,36 @@ Environment:
 TRACELOGGING_DEFINE_PROVIDER(
     g_FpcTraceProvider,
     "WinFPC.Driver",
-    (0x45c0544e, 0x8a86, 0x40c6, 0x9a, 0x63, 0x0c, 0xb8, 0x39, 0x30, 0x26, 0x90));
+    (0x45c0544e, 0x8a86, 0x40c6, 0x9a, 0x63, 0x0c, 0xb8, 0x39, 0x30, 0x26, 0x90)
+);
 
 VOID
-FpcTraceStatus(_In_z_ PCSTR Stage, _In_ LONG Result, _In_ ULONG Detail)
+FpcTraceStatus(
+    _In_z_ PCSTR Stage,
+    _In_ LONG Result,
+    _In_ ULONG Detail
+)
 {
-    TraceLoggingWrite(g_FpcTraceProvider, "Status",
-        TraceLoggingLevel(4),
-        TraceLoggingString(Stage, "Stage"),
-        TraceLoggingHexInt32(Result, "Result"),
-        TraceLoggingUInt32(Detail, "Detail"));
+    TraceLoggingWrite(
+        g_FpcTraceProvider, "Status", TraceLoggingLevel(4), TraceLoggingString(Stage, "Stage"),
+        TraceLoggingHexInt32(Result, "Result"), TraceLoggingUInt32(Detail, "Detail")
+    );
 }
 
 VOID
-EvtDriverCleanup(_In_ WDFOBJECT Object)
+EvtDriverCleanup(
+    _In_ WDFOBJECT Object
+)
 {
     UNREFERENCED_PARAMETER(Object);
     TraceLoggingUnregister(g_FpcTraceProvider);
 }
 
-extern "C"
-NTSTATUS
+extern "C" NTSTATUS
 DriverEntry(
     _In_ PDRIVER_OBJECT DriverObject,
     _In_ PUNICODE_STRING RegistryPath
-    )
+)
 {
     NTSTATUS status;
     WDF_DRIVER_CONFIG config;
@@ -57,24 +62,19 @@ DriverEntry(
     TraceLoggingRegister(g_FpcTraceProvider);
     FpcTraceStatus("DriverEntry", STATUS_SUCCESS);
 
-    TraceEvents(TRACE_LEVEL_INFORMATION,
-                BIOMETRIC_TRACE_DRIVER,
-                "%!FUNC! entry");
+    TraceEvents(TRACE_LEVEL_INFORMATION, BIOMETRIC_TRACE_DRIVER, "%!FUNC! entry");
 
     WDF_DRIVER_CONFIG_INIT(&config, EvtDeviceAdd);
     WDF_OBJECT_ATTRIBUTES_INIT(&attributes);
     attributes.EvtCleanupCallback = EvtDriverCleanup;
 
-    status = WdfDriverCreate(DriverObject,
-                             RegistryPath,
-                             &attributes,
-                             &config,
-                             WDF_NO_HANDLE);
-    if (!NT_SUCCESS(status)) {
-        TraceEvents(TRACE_LEVEL_ERROR,
-                    BIOMETRIC_TRACE_DRIVER,
-                    "%!FUNC! WdfDriverCreate failed %!STATUS!",
-                    status);
+    status = WdfDriverCreate(DriverObject, RegistryPath, &attributes, &config, WDF_NO_HANDLE);
+    if (!NT_SUCCESS(status))
+    {
+        TraceEvents(
+            TRACE_LEVEL_ERROR, BIOMETRIC_TRACE_DRIVER, "%!FUNC! WdfDriverCreate failed %!STATUS!",
+            status
+        );
         FpcTraceStatus("WdfDriverCreate", status);
         TraceLoggingUnregister(g_FpcTraceProvider);
         return status;
@@ -87,7 +87,7 @@ NTSTATUS
 EvtDeviceAdd(
     _In_ WDFDRIVER Driver,
     _Inout_ PWDFDEVICE_INIT DeviceInit
-    )
+)
 {
     NTSTATUS status;
     WDFDEVICE device;
@@ -110,8 +110,7 @@ EvtDeviceAdd(
     //
 
     WdfDeviceInitSetIoType(DeviceInit, WdfDeviceIoBuffered);
-    WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, EvtFileCreate,
-                               WDF_NO_EVENT_CALLBACK, EvtFileCleanup);
+    WDF_FILEOBJECT_CONFIG_INIT(&fileConfig, EvtFileCreate, WDF_NO_EVENT_CALLBACK, EvtFileCleanup);
     WdfDeviceInitSetFileObjectConfig(DeviceInit, &fileConfig, WDF_NO_OBJECT_ATTRIBUTES);
 
     //
@@ -135,12 +134,13 @@ EvtDeviceAdd(
     attributes.ExecutionLevel = WdfExecutionLevelPassive;
 
     status = WdfDeviceCreate(&DeviceInit, &attributes, &device);
-    if (!NT_SUCCESS(status)) {
-        TraceEvents(TRACE_LEVEL_ERROR,
-                    BIOMETRIC_TRACE_DRIVER,
-                    "%!FUNC! WdfDeviceCreate failed %!STATUS!",
-                    status);
-            FpcTraceStatus("DeviceCreate", status);
+    if (!NT_SUCCESS(status))
+    {
+        TraceEvents(
+            TRACE_LEVEL_ERROR, BIOMETRIC_TRACE_DRIVER, "%!FUNC! WdfDeviceCreate failed %!STATUS!",
+            status
+        );
+        FpcTraceStatus("DeviceCreate", status);
         return status;
     }
 
@@ -151,7 +151,10 @@ EvtDeviceAdd(
     WDF_OBJECT_ATTRIBUTES_INIT(&lockAttributes);
     lockAttributes.ParentObject = device;
     status = WdfWaitLockCreate(&lockAttributes, &context->SessionLock);
-    if (!NT_SUCCESS(status)) { return status; }
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
     context->FingerEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
     context->CancelEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     context->CancelDoneEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
@@ -159,7 +162,8 @@ EvtDeviceAdd(
     context->FileClosedEvent = CreateEventW(NULL, TRUE, FALSE, NULL);
     if (context->FingerEvent == NULL || context->CancelEvent == NULL ||
         context->CancelDoneEvent == NULL || context->StopEvent == NULL ||
-        context->FileClosedEvent == NULL) {
+        context->FileClosedEvent == NULL)
+    {
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -169,7 +173,8 @@ EvtDeviceAdd(
     idleSettings.UserControlOfIdleSettings = IdleDoNotAllowUserControl;
     status = WdfDeviceAssignS0IdleSettings(device, &idleSettings);
     FpcTraceStatus("AssignS0IdleSettings", status);
-    if (!NT_SUCCESS(status)) {
+    if (!NT_SUCCESS(status))
+    {
         return status;
     }
 
@@ -177,15 +182,14 @@ EvtDeviceAdd(
     // Expose the WBDI device interface the biometric service looks for.
     //
 
-    status = WdfDeviceCreateDeviceInterface(device,
-                                            &GUID_DEVINTERFACE_BIOMETRIC_READER,
-                                            NULL);
-    if (!NT_SUCCESS(status)) {
-        TraceEvents(TRACE_LEVEL_ERROR,
-                    BIOMETRIC_TRACE_DRIVER,
-                    "%!FUNC! interface create failed %!STATUS!",
-                    status);
-            FpcTraceStatus("DeviceInterfaceCreate", status);
+    status = WdfDeviceCreateDeviceInterface(device, &GUID_DEVINTERFACE_BIOMETRIC_READER, NULL);
+    if (!NT_SUCCESS(status))
+    {
+        TraceEvents(
+            TRACE_LEVEL_ERROR, BIOMETRIC_TRACE_DRIVER, "%!FUNC! interface create failed %!STATUS!",
+            status
+        );
+        FpcTraceStatus("DeviceInterfaceCreate", status);
         return status;
     }
 
@@ -198,16 +202,14 @@ EvtDeviceAdd(
     queueConfig.EvtIoDeviceControl = EvtIoDeviceControl;
     queueConfig.EvtIoStop = EvtIoStop;
 
-    status = WdfIoQueueCreate(device,
-                              &queueConfig,
-                              WDF_NO_OBJECT_ATTRIBUTES,
-                              &queue);
-    if (!NT_SUCCESS(status)) {
-        TraceEvents(TRACE_LEVEL_ERROR,
-                    BIOMETRIC_TRACE_DRIVER,
-                    "%!FUNC! queue create failed %!STATUS!",
-                    status);
-            FpcTraceStatus("QueueCreate", status);
+    status = WdfIoQueueCreate(device, &queueConfig, WDF_NO_OBJECT_ATTRIBUTES, &queue);
+    if (!NT_SUCCESS(status))
+    {
+        TraceEvents(
+            TRACE_LEVEL_ERROR, BIOMETRIC_TRACE_DRIVER, "%!FUNC! queue create failed %!STATUS!",
+            status
+        );
+        FpcTraceStatus("QueueCreate", status);
         return status;
     }
 
@@ -218,15 +220,31 @@ EvtDeviceAdd(
 VOID
 EvtDeviceContextDestroy(
     _In_ WDFOBJECT Object
-    )
+)
 {
     PDEVICE_CONTEXT context = GetDeviceContext(Object);
-    if (context->ObjectsConstructed) {
-        if (context->FingerEvent != NULL) { CloseHandle(context->FingerEvent); }
-        if (context->CancelEvent != NULL) { CloseHandle(context->CancelEvent); }
-        if (context->CancelDoneEvent != NULL) { CloseHandle(context->CancelDoneEvent); }
-        if (context->StopEvent != NULL) { CloseHandle(context->StopEvent); }
-        if (context->FileClosedEvent != NULL) { CloseHandle(context->FileClosedEvent); }
+    if (context->ObjectsConstructed)
+    {
+        if (context->FingerEvent != NULL)
+        {
+            CloseHandle(context->FingerEvent);
+        }
+        if (context->CancelEvent != NULL)
+        {
+            CloseHandle(context->CancelEvent);
+        }
+        if (context->CancelDoneEvent != NULL)
+        {
+            CloseHandle(context->CancelDoneEvent);
+        }
+        if (context->StopEvent != NULL)
+        {
+            CloseHandle(context->StopEvent);
+        }
+        if (context->FileClosedEvent != NULL)
+        {
+            CloseHandle(context->FileClosedEvent);
+        }
         context->~DEVICE_CONTEXT();
     }
 }

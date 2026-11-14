@@ -13,15 +13,15 @@
 #include "internal.h"
 #include "FpcTee.h"
 
-FpcTee::FpcTee()
-    : m_Channel(NULL)
-{
-}
+FpcTee::FpcTee() : m_Channel(NULL) {}
 
 HRESULT
-FpcTee::Attach(_In_opt_ TzSecureChannel *Channel)
+FpcTee::Attach(
+    _In_opt_ TzSecureChannel *Channel
+)
 {
-    if (Channel == NULL) {
+    if (Channel == NULL)
+    {
         //
         // Detach: drop the session binding; further exchanges fail with
         // E_NOT_VALID_STATE until a new channel is attached.
@@ -29,7 +29,8 @@ FpcTee::Attach(_In_opt_ TzSecureChannel *Channel)
         m_Channel = NULL;
         return S_OK;
     }
-    if (!Channel->Connected()) {
+    if (!Channel->Connected())
+    {
         return E_INVALIDARG;
     }
     m_Channel = Channel;
@@ -40,41 +41,53 @@ HRESULT
 FpcTee::Exchange(
     _In_ UINT32 Group,
     _In_ UINT32 Sub,
-    _In_reads_bytes_opt_(InLen) const VOID *InPayload, _In_ ULONG InLen,
-    _Out_writes_bytes_opt_(OutLen) VOID *OutPayload, _In_ ULONG OutLen,
-    _Out_opt_ INT32 *TaStatus)
+    _In_reads_bytes_opt_(InLen) const VOID *InPayload,
+    _In_ ULONG InLen,
+    _Out_writes_bytes_opt_(OutLen) VOID *OutPayload,
+    _In_ ULONG OutLen,
+    _Out_opt_ INT32 *TaStatus
+)
 {
-    if (!IsAttached()) {
+    if (!IsAttached())
+    {
         return E_NOT_VALID_STATE;
     }
-    if (InLen > FPC_TEE_MAX_PAYLOAD || OutLen > FPC_TEE_MAX_PAYLOAD) {
+    if (InLen > FPC_TEE_MAX_PAYLOAD || OutLen > FPC_TEE_MAX_PAYLOAD)
+    {
         return E_INVALIDARG;
     }
-    if ((InLen != 0 && InPayload == NULL) || (OutLen != 0 && OutPayload == NULL)) {
+    if ((InLen != 0 && InPayload == NULL) || (OutLen != 0 && OutPayload == NULL))
+    {
         return E_INVALIDARG;
     }
     UCHAR message[8 + FPC_TEE_MAX_PAYLOAD] = {};
     CopyMemory(message, &Group, sizeof(Group));
     CopyMemory(message + 4, &Sub, sizeof(Sub));
-    if (InLen != 0) {
+    if (InLen != 0)
+    {
         CopyMemory(message + 8, InPayload, InLen);
     }
     INT32 appResult = FPC_ERROR_IO;
     HRESULT hr = m_Channel->ExchangeShared(message, sizeof(message), &appResult);
     if (SUCCEEDED(hr) && appResult != 0 &&
         !(Group == FPC_TEE_GROUP_BIO && (Sub == 2 || (Sub == 4 && appResult == 12))) &&
-                !(Group == FPC_TEE_GROUP_SENSOR &&
-                    (Sub == 4 || (Sub == 1 && appResult == 1)))) {
+        !(Group == FPC_TEE_GROUP_SENSOR && (Sub == 4 || (Sub == 1 && appResult == 1))))
+    {
         hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
-    if (TaStatus != NULL) {
+    if (TaStatus != NULL)
+    {
         *TaStatus = appResult;
     }
     FpcTraceStatus("FpccetExchange", hr, (Group << 16) | Sub);
-    if (SUCCEEDED(hr) && OutLen != 0) {
-        if (Group == FPC_TEE_GROUP_BIO && Sub == 4 && appResult == 12) {
+    if (SUCCEEDED(hr) && OutLen != 0)
+    {
+        if (Group == FPC_TEE_GROUP_BIO && Sub == 4 && appResult == 12)
+        {
             RtlZeroMemory(OutPayload, OutLen);
-        } else {
+        }
+        else
+        {
             CopyMemory(OutPayload, message + 8, OutLen);
         }
     }
@@ -101,9 +114,13 @@ FpcTee::BioInit()
 }
 
 HRESULT
-FpcTee::GetSensorInfo(_Out_writes_bytes_(OutLen) PVOID Info, _In_ ULONG OutLen)
+FpcTee::GetSensorInfo(
+    _Out_writes_bytes_(OutLen) PVOID Info,
+    _In_ ULONG OutLen
+)
 {
-    if (Info == NULL || OutLen == 0) {
+    if (Info == NULL || OutLen == 0)
+    {
         return E_INVALIDARG;
     }
     RtlZeroMemory(Info, OutLen);
@@ -113,7 +130,10 @@ FpcTee::GetSensorInfo(_Out_writes_bytes_(OutLen) PVOID Info, _In_ ULONG OutLen)
 HRESULT
 FpcTee::CheckStatus()
 {
-    if (!IsAttached()) { return E_NOT_VALID_STATE; }
+    if (!IsAttached())
+    {
+        return E_NOT_VALID_STATE;
+    }
     UCHAR message[0x418] = {};
     const UINT32 group = FPC_TEE_GROUP_TA_INFO;
     CopyMemory(message, &group, sizeof(group));
@@ -123,13 +143,18 @@ FpcTee::CheckStatus()
 }
 
 HRESULT
-FpcTee::CaptureImage(_Out_opt_ INT32 *TaStatus)
+FpcTee::CaptureImage(
+    _Out_opt_ INT32 *TaStatus
+)
 {
     UINT32 parameters[] = {1, 0, 0, 0};
     INT32 result = FPC_ERROR_IO;
-    HRESULT hr = Exchange(FPC_TEE_GROUP_SENSOR, 4, parameters, sizeof(parameters),
-                           NULL, 0, &result);
-    if (TaStatus != NULL) { *TaStatus = result; }
+    HRESULT hr =
+        Exchange(FPC_TEE_GROUP_SENSOR, 4, parameters, sizeof(parameters), NULL, 0, &result);
+    if (TaStatus != NULL)
+    {
+        *TaStatus = result;
+    }
     return SUCCEEDED(hr) && result != 0 ? WINBIO_E_BAD_CAPTURE : hr;
 }
 
@@ -152,32 +177,59 @@ FpcTee::ArmFingerUp()
 }
 
 HRESULT
-FpcTee::CheckFingerUp(_Out_ BOOLEAN *Released)
+FpcTee::CheckFingerUp(
+    _Out_ BOOLEAN *Released
+)
 {
-    if (Released == NULL) { return E_INVALIDARG; }
+    if (Released == NULL)
+    {
+        return E_INVALIDARG;
+    }
     *Released = FALSE;
     INT32 result = FPC_ERROR_IO;
     HRESULT hr = Exchange(FPC_TEE_GROUP_SENSOR, 1, NULL, 0, NULL, 0, &result);
-    if (SUCCEEDED(hr)) { *Released = result == 1; }
+    if (SUCCEEDED(hr))
+    {
+        *Released = result == 1;
+    }
     return hr;
 }
 
 HRESULT
-FpcTee::Enrol(_Out_opt_ INT32 *TaStatus, _Out_opt_ UINT32 *Remaining)
+FpcTee::Enrol(
+    _Out_opt_ INT32 *TaStatus,
+    _Out_opt_ UINT32 *Remaining
+)
 {
     UINT32 out = 0;
     INT32 result = FPC_ERROR_IO;
-    if (Remaining != NULL) { *Remaining = 0; }
+    if (Remaining != NULL)
+    {
+        *Remaining = 0;
+    }
     HRESULT hr = Exchange(FPC_TEE_GROUP_BIO, 2, NULL, 0, &out, sizeof(out), &result);
-    if (TaStatus != NULL) { *TaStatus = result; }
-    if (FAILED(hr)) { return hr; }
-    switch (result) {
+    if (TaStatus != NULL)
+    {
+        *TaStatus = result;
+    }
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+    switch (result)
+    {
     case FPC_ERROR_NONE:
         return S_OK;
     case FPC_STATUS_ENROLL_PROGRESS:
     case FPC_STATUS_ENROLL_TOO_SIMILAR:
-        if (out == 0) { return HRESULT_FROM_WIN32(ERROR_INVALID_DATA); }
-        if (Remaining != NULL) { *Remaining = out; }
+        if (out == 0)
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        if (Remaining != NULL)
+        {
+            *Remaining = out;
+        }
         return S_OK;
     case FPC_STATUS_ENROLL_LOW_COVERAGE:
     case FPC_STATUS_ENROLL_LOW_QUALITY:
@@ -195,22 +247,36 @@ FpcTee::LoadEmptyDatabase()
 }
 
 HRESULT
-FpcTee::ExportDatabase(_Outptr_result_bytebuffer_(*Bytes) UCHAR **Data, _Out_ ULONG *Bytes)
+FpcTee::ExportDatabase(
+    _Outptr_result_bytebuffer_(*Bytes) UCHAR **Data,
+    _Out_ ULONG *Bytes
+)
 {
-    if (Data == NULL || Bytes == NULL) { return E_INVALIDARG; }
+    if (Data == NULL || Bytes == NULL)
+    {
+        return E_INVALIDARG;
+    }
     *Data = NULL;
     *Bytes = 0;
     ULONG size = 0;
     ULONG query = 0;
     HRESULT hr = Exchange(4, 6, &query, sizeof(query), &size, sizeof(size), NULL);
-    if (FAILED(hr)) { return hr; }
-    if (size == 0 || size > FPC_TEE_MAX_DATABASE) {
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+    if (size == 0 || size > FPC_TEE_MAX_DATABASE)
+    {
         return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
     UCHAR *data = (UCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);
-    if (data == NULL) { return E_OUTOFMEMORY; }
+    if (data == NULL)
+    {
+        return E_OUTOFMEMORY;
+    }
     hr = TransferDatabase(FALSE, data, size);
-    if (FAILED(hr)) {
+    if (FAILED(hr))
+    {
         SecureZeroMemory(data, size);
         HeapFree(GetProcessHeap(), 0, data);
         return hr;
@@ -221,42 +287,66 @@ FpcTee::ExportDatabase(_Outptr_result_bytebuffer_(*Bytes) UCHAR **Data, _Out_ UL
 }
 
 HRESULT
-FpcTee::ImportDatabase(_In_reads_bytes_(Bytes) const UCHAR *Data, _In_ ULONG Bytes)
+FpcTee::ImportDatabase(
+    _In_reads_bytes_(Bytes) const UCHAR *Data,
+    _In_ ULONG Bytes
+)
 {
-    if (Data == NULL || Bytes == 0 || Bytes > FPC_TEE_MAX_DATABASE) { return E_INVALIDARG; }
+    if (Data == NULL || Bytes == 0 || Bytes > FPC_TEE_MAX_DATABASE)
+    {
+        return E_INVALIDARG;
+    }
     return TransferDatabase(TRUE, const_cast<UCHAR *>(Data), Bytes);
 }
 
 HRESULT
-FpcTee::TransferDatabase(_In_ BOOLEAN Import, _Inout_updates_bytes_(Bytes) UCHAR *Data,
-                        _In_ ULONG Bytes)
+FpcTee::TransferDatabase(
+    _In_ BOOLEAN Import,
+    _Inout_updates_bytes_(Bytes) UCHAR *Data,
+    _In_ ULONG Bytes
+)
 {
     ULONG parameters[] = {0, Import ? 1u : 0u, Bytes};
     HRESULT hr = Exchange(4, 14, parameters, sizeof(parameters), NULL, 0, NULL);
-    if (FAILED(hr)) { return hr; }
+    if (FAILED(hr))
+    {
+        return hr;
+    }
     UCHAR *message = (UCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, 0x1000);
-    if (message == NULL) {
+    if (message == NULL)
+    {
         Exchange(4, 15, NULL, 0, NULL, 0, NULL);
         return E_OUTOFMEMORY;
     }
     const ULONG group = 4;
     const ULONG command = Import ? 17 : 16;
     ULONG offset = 0;
-    while (offset < Bytes) {
+    while (offset < Bytes)
+    {
         ULONG chunk = min(Bytes - offset, 0x1000u - 0x70u);
         RtlZeroMemory(message, 0x1000);
         CopyMemory(message, &group, sizeof(group));
         CopyMemory(message + 4, &command, sizeof(command));
         CopyMemory(message + 8, &chunk, sizeof(chunk));
-        if (Import) { CopyMemory(message + 12, Data + offset, chunk); }
+        if (Import)
+        {
+            CopyMemory(message + 12, Data + offset, chunk);
+        }
         INT32 remaining = -1;
         hr = m_Channel->ExchangeShared(message, 0x1000, &remaining);
-        if (FAILED(hr)) { break; }
-        if ((ULONG)remaining != Bytes - offset - chunk) {
+        if (FAILED(hr))
+        {
+            break;
+        }
+        if ((ULONG)remaining != Bytes - offset - chunk)
+        {
             hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
             break;
         }
-        if (!Import) { CopyMemory(Data + offset, message + 12, chunk); }
+        if (!Import)
+        {
+            CopyMemory(Data + offset, message + 12, chunk);
+        }
         offset += chunk;
     }
     SecureZeroMemory(message, 0x1000);
@@ -266,15 +356,21 @@ FpcTee::TransferDatabase(_In_ BOOLEAN Import, _Inout_updates_bytes_(Bytes) UCHAR
 }
 
 HRESULT
-FpcTee::EndEnrol(_Out_opt_ UINT32 *TemplateId, _Out_opt_ UINT32 *FingerId)
+FpcTee::EndEnrol(
+    _Out_opt_ UINT32 *TemplateId,
+    _Out_opt_ UINT32 *FingerId
+)
 {
     UINT32 fingerId = 0;
     HRESULT hr = Exchange(FPC_TEE_GROUP_BIO, 3, NULL, 0, &fingerId, sizeof(fingerId), NULL);
-    if (SUCCEEDED(hr)) {
-        if (TemplateId != NULL) {
+    if (SUCCEEDED(hr))
+    {
+        if (TemplateId != NULL)
+        {
             *TemplateId = fingerId;
         }
-        if (FingerId != NULL) {
+        if (FingerId != NULL)
+        {
             *FingerId = fingerId;
         }
     }
@@ -282,16 +378,22 @@ FpcTee::EndEnrol(_Out_opt_ UINT32 *TemplateId, _Out_opt_ UINT32 *FingerId)
 }
 
 HRESULT
-FpcTee::Identify(_Out_opt_ INT32 *TaStatus, _Out_opt_ UINT32 *FingerId,
-                _Out_opt_ UINT32 *TemplateId)
+FpcTee::Identify(
+    _Out_opt_ INT32 *TaStatus,
+    _Out_opt_ UINT32 *FingerId,
+    _Out_opt_ UINT32 *TemplateId
+)
 {
     UINT32 fingerId = 0;
     HRESULT hr = Exchange(FPC_TEE_GROUP_BIO, 4, NULL, 0, &fingerId, sizeof(fingerId), TaStatus);
-    if (SUCCEEDED(hr)) {
-        if (FingerId != NULL) {
+    if (SUCCEEDED(hr))
+    {
+        if (FingerId != NULL)
+        {
             *FingerId = fingerId;
         }
-        if (TemplateId != NULL) {
+        if (TemplateId != NULL)
+        {
             *TemplateId = fingerId;
         }
     }

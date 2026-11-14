@@ -1,5 +1,5 @@
 /*++
- 
+
     THIS CODE AND INFORMATION IS PROVIDED "AS IS" WITHOUT WARRANTY OF
     ANY KIND, EITHER EXPRESSED OR IMPLIED, INCLUDING BUT NOT LIMITED TO
     THE IMPLIED WARRANTIES OF MERCHANTABILITY AND/OR FITNESS FOR A
@@ -36,13 +36,13 @@ NOTES:
 //
 // Necessary for compiling under VC.
 //
-#if(!defined(WINVER) || (WINVER < 0x0500))
-	#undef WINVER
-	#define WINVER          0x0500
+#if (!defined(WINVER) || (WINVER < 0x0500))
+#undef WINVER
+#define WINVER 0x0500
 #endif
-#if(!defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0500))
-	#undef _WIN32_WINNT
-	#define _WIN32_WINNT    0x0500
+#if (!defined(_WIN32_WINNT) || (_WIN32_WINNT < 0x0500))
+#undef _WIN32_WINNT
+#define _WIN32_WINNT 0x0500
 #endif
 
 //

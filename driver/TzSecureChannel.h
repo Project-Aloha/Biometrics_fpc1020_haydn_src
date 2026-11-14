@@ -23,18 +23,17 @@
 // Device interface the secure-channel driver publishes.
 // Value: 41C66D2A-A9F1-40CA-A329-AE096C03EE68
 //
-#define TZ_SCM_INTERFACE_STRING \
-    L"{41C66D2A-A9F1-40CA-A329-AE096C03EE68}"
+#define TZ_SCM_INTERFACE_STRING L"{41C66D2A-A9F1-40CA-A329-AE096C03EE68}"
 
 //
 // Control codes. Device category 50001, function ids observed on the
 // shipping SM8350 driver set.
 //
-#define TZ_SCM_DEVICE_CATEGORY   50001u
+#define TZ_SCM_DEVICE_CATEGORY 50001u
 
-#define TZ_IOCTL_SHARED_ALLOCATE \
+#define TZ_IOCTL_SHARED_ALLOCATE                                                                   \
     CTL_CODE(TZ_SCM_DEVICE_CATEGORY, 0x1043u, METHOD_NEITHER, FILE_ANY_ACCESS)
-#define TZ_IOCTL_SHARED_FREE \
+#define TZ_IOCTL_SHARED_FREE                                                                       \
     CTL_CODE(TZ_SCM_DEVICE_CATEGORY, 0x1044u, METHOD_NEITHER, FILE_ANY_ACCESS)
 
 //
@@ -43,13 +42,16 @@
 //
 class TzSecureChannel
 {
-public:
+  public:
     TzSecureChannel();
     ~TzSecureChannel();
 
-    HRESULT Disconnect();
-    HRESULT ReleaseSharedBuffer();
-    HRESULT ExchangeShared(
+    HRESULT
+    Disconnect();
+    HRESULT
+    ReleaseSharedBuffer();
+    HRESULT
+    ExchangeShared(
         _Inout_updates_bytes_(MessageBytes) PVOID Message,
         _In_ ULONG MessageBytes,
         _Out_ INT32 *AppResult
@@ -67,7 +69,7 @@ public:
         return m_Handle != INVALID_HANDLE_VALUE;
     }
 
-private:
+  private:
     HANDLE m_Handle;
     HANDLE m_BiometricService;
     UINT64 m_SharedHandle;
@@ -75,5 +77,6 @@ private:
     PVOID m_SharedVirtual;
 
     TzSecureChannel(const TzSecureChannel &);
-    TzSecureChannel &operator=(const TzSecureChannel &);
+    TzSecureChannel &
+    operator=(const TzSecureChannel &);
 };
