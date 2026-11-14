@@ -343,6 +343,24 @@ FpcConnectTrustzone(
         return HrToNt(hr);
     }
 
+    if (!Context->HardwareAuthReady)
+    {
+        hr = Context->FpcTee.InitHardwareAuth();
+        FpcTraceStatus("HardwareAuthInit", hr);
+        if (FAILED(hr))
+        {
+            HRESULT releaseHr = Context->FpcTee.SensorRelease();
+            FpcTraceStatus("HardwareAuthSensorRollback", releaseHr);
+            FpcDisconnectTrustzone(Context);
+            return HrToNt(hr);
+        }
+        Context->HardwareAuthReady = TRUE;
+    }
+    else
+    {
+        FpcTraceStatus("HardwareAuthReused", S_OK);
+    }
+
     Context->TzReady = TRUE;
     return STATUS_SUCCESS;
 }
@@ -379,6 +397,7 @@ FpcDisconnectTrustzone(
     {
         Context->BioInitAttempted = FALSE;
         Context->BioInitResult = E_NOT_VALID_STATE;
+        Context->HardwareAuthReady = FALSE;
     }
     FpcTraceStatus(CloseChannel ? "ScmDisconnect" : "TrustzoneReset", hr);
 }

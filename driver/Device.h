@@ -47,6 +47,7 @@ typedef struct _DEVICE_CONTEXT
     BOOLEAN TzReady;
     BOOLEAN BioInitAttempted;
     HRESULT BioInitResult;
+    BOOLEAN HardwareAuthReady;
     BOOLEAN ObjectsConstructed;
     BOOLEAN Powered;
     WDFWAITLOCK SessionLock;
