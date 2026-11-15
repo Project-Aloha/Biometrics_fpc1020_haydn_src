@@ -567,6 +567,36 @@ SendKeymasterCommand(
 }
 
 HRESULT
+TraceGatekeeperVersion(
+    _In_ HANDLE Service
+)
+{
+    const UINT32 request = 0x200;
+    UCHAR reply[20] = {};
+    ULONG replyBytes = 0;
+    HRESULT hr = SendKeymasterCommand(
+        Service, (const UCHAR *)&request, sizeof(request), reply, sizeof(reply), sizeof(reply),
+        &replyBytes
+    );
+    FpcTraceStatus("GatekeeperVersionSend", hr, replyBytes);
+    if (SUCCEEDED(hr))
+    {
+        INT32 result = -1;
+        CopyMemory(&result, reply, sizeof(result));
+        FpcTraceStatus("GatekeeperVersionResult", result);
+        if (result == 0)
+        {
+            UINT32 version[4] = {};
+            CopyMemory(version, reply + 4, sizeof(version));
+            FpcTraceStatus("GatekeeperVersionApi", version[0], version[1]);
+            FpcTraceStatus("GatekeeperVersionTa", version[2], version[3]);
+        }
+    }
+    SecureZeroMemory(reply, sizeof(reply));
+    return hr;
+}
+
+HRESULT
 DeleteGatekeeperUser(
     _In_ HANDLE Service,
     _In_ UINT32 UserId
@@ -1047,16 +1077,23 @@ TzSecureChannel::CreateEnrollmentAuthToken(
         const UCHAR *payload = NULL;
         ULONG payloadBytes = 0;
         ULONG handleBytes = 0;
+        UINT32 declaredPayloadBytes = 0;
+        CopyMemory(&declaredPayloadBytes, reply + 4, sizeof(declaredPayloadBytes));
+        FpcTraceStatus("GatekeeperEnrollReplyLength", declaredPayloadBytes, replyBytes);
         hr = ReadGatekeeperReply(reply, replyBytes, &payload, &payloadBytes, &result);
         enrolled = result == 0;
         FpcTraceStatus("GatekeeperEnrollResult", result, payloadBytes);
+        if (result == -30)
+        {
+            TraceGatekeeperVersion(keymaster);
+        }
         if (SUCCEEDED(hr))
         {
             hr = DecodeGatekeeperHandle(
                 payload, payloadBytes, passwordHandle, sizeof(passwordHandle), &handleBytes
             );
+            FpcTraceStatus("GatekeeperEnrollDecode", hr, handleBytes);
         }
-        FpcTraceStatus("GatekeeperEnrollDecode", hr, handleBytes);
         if (FAILED(hr))
         {
             break;
@@ -1083,13 +1120,15 @@ TzSecureChannel::CreateEnrollmentAuthToken(
         }
 
         result = -1;
+        CopyMemory(&declaredPayloadBytes, reply + 4, sizeof(declaredPayloadBytes));
+        FpcTraceStatus("GatekeeperVerifyReplyLength", declaredPayloadBytes, replyBytes);
         hr = ReadGatekeeperReply(reply, replyBytes, &payload, &payloadBytes, &result);
         FpcTraceStatus("GatekeeperVerifyResult", result, payloadBytes);
         if (SUCCEEDED(hr))
         {
             hr = DecodeGatekeeperToken(payload, payloadBytes, Challenge, Token);
+            FpcTraceStatus("GatekeeperTokenDecode", hr);
         }
-        FpcTraceStatus("GatekeeperTokenDecode", hr);
         if (FAILED(hr))
         {
             break;
