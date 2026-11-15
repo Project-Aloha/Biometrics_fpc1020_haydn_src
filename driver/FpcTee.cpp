@@ -165,23 +165,29 @@ FpcTee::AuthorizeEnrollment()
         return hr;
     }
 
-    UCHAR token[69] = {};
+    UCHAR authorization[sizeof(UINT32) + 69] = {};
     ULONG tokenBytes = 0;
-    hr = m_Channel->CreateEnrollmentAuthToken(challenge, token, sizeof(token), &tokenBytes);
+    hr = m_Channel->CreateEnrollmentAuthToken(
+        challenge, authorization + sizeof(UINT32), sizeof(authorization) - sizeof(UINT32),
+        &tokenBytes
+    );
     FpcTraceStatus("HardwareAuthToken", hr, tokenBytes);
     if (SUCCEEDED(hr))
     {
-        if (tokenBytes != sizeof(token))
+        if (tokenBytes != sizeof(authorization) - sizeof(UINT32))
         {
             hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
         }
         else
         {
-            hr = Exchange(FPC_TEE_GROUP_HW_AUTH, 3, token, tokenBytes, NULL, 0, NULL);
+            CopyMemory(authorization, &tokenBytes, sizeof(tokenBytes));
+            hr = Exchange(
+                FPC_TEE_GROUP_HW_AUTH, 3, authorization, sizeof(authorization), NULL, 0, NULL
+            );
             FpcTraceStatus("HardwareAuthAuthorize", hr);
         }
     }
-    SecureZeroMemory(token, sizeof(token));
+    SecureZeroMemory(authorization, sizeof(authorization));
     challenge = 0;
     return hr;
 }
