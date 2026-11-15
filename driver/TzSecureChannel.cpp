@@ -79,9 +79,9 @@ DEFINE_GUID(
 namespace
 {
 
-#define GATEKEEPER_ENROLL_COMMAND 0x1001u
-#define GATEKEEPER_VERIFY_COMMAND 0x1002u
-#define GATEKEEPER_DELETE_USER_COMMAND 0x1003u
+#define GATEKEEPER_ENROLL_COMMAND 0x00021001u
+#define GATEKEEPER_VERIFY_COMMAND 0x00021002u
+#define GATEKEEPER_DELETE_USER_COMMAND 0x00021003u
 #define GATEKEEPER_CREDENTIAL_BYTES 32u
 #define GATEKEEPER_AUTH_TOKEN_BYTES 69u
 
@@ -101,6 +101,308 @@ StoreUint64(
 )
 {
     CopyMemory(Buffer, &Value, sizeof(Value));
+}
+
+class GatekeeperCborWriter
+{
+  public:
+    GatekeeperCborWriter(
+        UCHAR *Buffer,
+        ULONG Capacity
+    )
+        : m_Buffer(Buffer), m_Capacity(Capacity), m_Size(0)
+    {
+    }
+
+    BOOL
+    Head(
+        UCHAR Major,
+        UINT64 Value
+    )
+    {
+        ULONG extra = Value < 24            ? 0
+                      : Value <= 0xff       ? 1
+                      : Value <= 0xffff     ? 2
+                      : Value <= 0xffffffff ? 4
+                                            : 8;
+        if (1 + extra > m_Capacity - m_Size)
+        {
+            return FALSE;
+        }
+        const UCHAR additional = extra == 0   ? (UCHAR)Value
+                                 : extra == 1 ? 24
+                                 : extra == 2 ? 25
+                                 : extra == 4 ? 26
+                                              : 27;
+        m_Buffer[m_Size++] = (UCHAR)((Major << 5) | additional);
+        for (ULONG remaining = extra; remaining != 0; --remaining)
+        {
+            m_Buffer[m_Size++] = (UCHAR)(Value >> ((remaining - 1) * 8));
+        }
+        return TRUE;
+    }
+
+    BOOL
+    Integer(
+        UINT32 Key,
+        UINT64 Value
+    )
+    {
+        return Head(0, Key) && Head(0, Value);
+    }
+
+    BOOL
+    Bytes(
+        UINT32 Key,
+        const UCHAR *Value,
+        ULONG Length
+    )
+    {
+        if (Value == NULL || !Head(0, Key) || !Head(2, Length) || Length > m_Capacity - m_Size)
+        {
+            return FALSE;
+        }
+        CopyMemory(m_Buffer + m_Size, Value, Length);
+        m_Size += Length;
+        return TRUE;
+    }
+
+    ULONG
+    Size() const
+    {
+        return m_Size;
+    }
+
+  private:
+    UCHAR *m_Buffer;
+    ULONG m_Capacity;
+    ULONG m_Size;
+};
+
+class GatekeeperCborReader
+{
+  public:
+    GatekeeperCborReader(
+        const UCHAR *Buffer,
+        ULONG Length
+    )
+        : m_Buffer(Buffer), m_Length(Length), m_Position(0)
+    {
+    }
+
+    BOOL
+    Head(
+        UCHAR *Major,
+        UINT64 *Value
+    )
+    {
+        if (m_Position == m_Length)
+        {
+            return FALSE;
+        }
+        const UCHAR head = m_Buffer[m_Position++];
+        *Major = head >> 5;
+        const UCHAR additional = head & 31;
+        if (additional < 24)
+        {
+            *Value = additional;
+            return TRUE;
+        }
+        if (additional > 27)
+        {
+            return FALSE;
+        }
+        const ULONG extra = 1u << (additional - 24);
+        if (extra > m_Length - m_Position)
+        {
+            return FALSE;
+        }
+        *Value = 0;
+        for (ULONG index = 0; index < extra; ++index)
+        {
+            *Value = (*Value << 8) | m_Buffer[m_Position++];
+        }
+        return TRUE;
+    }
+
+    BOOL
+    Integer(
+        UINT64 *Value
+    )
+    {
+        UCHAR major = 0;
+        if (!Head(&major, Value) || major > 1)
+        {
+            return FALSE;
+        }
+        if (major == 1)
+        {
+            *Value = ~*Value;
+        }
+        return TRUE;
+    }
+
+    BOOL
+    Bytes(
+        const UCHAR **Value,
+        ULONG *Length
+    )
+    {
+        UCHAR major = 0;
+        UINT64 length = 0;
+        if (!Head(&major, &length) || major != 2 || length > m_Length - m_Position)
+        {
+            return FALSE;
+        }
+        *Value = m_Buffer + m_Position;
+        *Length = (ULONG)length;
+        m_Position += *Length;
+        return TRUE;
+    }
+
+    BOOL
+    Complete() const
+    {
+        return m_Position == m_Length;
+    }
+
+  private:
+    const UCHAR *m_Buffer;
+    ULONG m_Length;
+    ULONG m_Position;
+};
+
+HRESULT
+ReadGatekeeperReply(
+    const UCHAR *Reply,
+    ULONG ReplyBytes,
+    const UCHAR **Payload,
+    ULONG *PayloadBytes,
+    INT32 *Result
+)
+{
+    *Payload = NULL;
+    *PayloadBytes = 0;
+    *Result = -1;
+    if (ReplyBytes < 8)
+    {
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    CopyMemory(Result, Reply, sizeof(*Result));
+    if (*Result != 0)
+    {
+        return E_FAIL;
+    }
+    UINT32 length = 0;
+    CopyMemory(&length, Reply + 4, sizeof(length));
+    if (length > ReplyBytes - 8)
+    {
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    *Payload = Reply + 8;
+    *PayloadBytes = length;
+    return S_OK;
+}
+
+HRESULT
+DecodeGatekeeperHandle(
+    const UCHAR *Payload,
+    ULONG PayloadBytes,
+    UCHAR *Handle,
+    ULONG Capacity,
+    ULONG *HandleBytes
+)
+{
+    GatekeeperCborReader reader(Payload, PayloadBytes);
+    UCHAR major = 0;
+    UINT64 count = 0;
+    UINT64 key = 0;
+    const UCHAR *handle = NULL;
+    ULONG length = 0;
+    *HandleBytes = 0;
+    if (!reader.Head(&major, &count) || major != 5 || count != 1 || !reader.Integer(&key) ||
+        key != 6 || !reader.Bytes(&handle, &length) || length == 0 || length > Capacity ||
+        !reader.Complete())
+    {
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    CopyMemory(Handle, handle, length);
+    *HandleBytes = length;
+    return S_OK;
+}
+
+HRESULT
+DecodeGatekeeperToken(
+    const UCHAR *Payload,
+    ULONG PayloadBytes,
+    UINT64 Challenge,
+    UCHAR *Token
+)
+{
+    GatekeeperCborReader reader(Payload, PayloadBytes);
+    UCHAR major = 0;
+    UINT64 count = 0;
+    if (!reader.Head(&major, &count) || major != 5 || count != 7)
+    {
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    UINT32 seen = 0;
+    for (ULONG index = 0; index < 7; ++index)
+    {
+        UINT64 key = 0;
+        if (!reader.Integer(&key) || (key != 4 && (key < 11 || key > 16)))
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        const UINT32 field = key == 4 ? 1 : key == 11 ? 0 : (UINT32)key - 10;
+        if ((seen & (1u << field)) != 0)
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        seen |= 1u << field;
+        if (key == 16)
+        {
+            const UCHAR *mac = NULL;
+            ULONG bytes = 0;
+            if (!reader.Bytes(&mac, &bytes) || bytes != 32)
+            {
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+            CopyMemory(Token + 37, mac, bytes);
+            continue;
+        }
+        UINT64 value = 0;
+        if (!reader.Integer(&value))
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        if (key == 11)
+        {
+            if (value != 0)
+            {
+                return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
+            }
+            Token[0] = 0;
+        }
+        else if (key == 14)
+        {
+            if (value != 0x01000000)
+            {
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+            StoreUint32(Token + 25, (UINT32)value);
+        }
+        else
+        {
+            if ((key == 4 && value != Challenge) || (key == 12 && value == 0))
+            {
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+            const ULONG offset = key == 4 ? 1 : key == 12 ? 9 : key == 13 ? 17 : 29;
+            StoreUint64(Token + offset, value);
+        }
+    }
+    return seen == 0x7f && reader.Complete() ? S_OK : HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
 }
 
 HRESULT
@@ -270,21 +572,25 @@ DeleteGatekeeperUser(
     _In_ UINT32 UserId
 )
 {
-    UCHAR request[8] = {};
+    UCHAR request[32] = {};
     UCHAR reply[16] = {};
     StoreUint32(request, GATEKEEPER_DELETE_USER_COMMAND);
-    StoreUint32(request + 4, UserId);
+    GatekeeperCborWriter writer(request + 4, sizeof(request) - 4);
+    if (!writer.Head(5, 1) || !writer.Integer(3, UserId))
+    {
+        return E_FAIL;
+    }
     ULONG replyBytes = 0;
     HRESULT hr = SendKeymasterCommand(
-        Service, request, sizeof(request), reply, sizeof(reply), sizeof(INT32), &replyBytes
+        Service, request, 4 + writer.Size(), reply, sizeof(reply), 8, &replyBytes
     );
     FpcTraceStatus("GatekeeperDeleteSend", hr, replyBytes);
     if (SUCCEEDED(hr))
     {
-        INT32 result = -1;
-        CopyMemory(&result, reply, sizeof(result));
-        FpcTraceStatus("GatekeeperDeleteResult", result);
-        if (result != 0)
+        INT32 deleteResult = -1;
+        CopyMemory(&deleteResult, reply, sizeof(deleteResult));
+        FpcTraceStatus("GatekeeperDeleteResult", deleteResult);
+        if (deleteResult != 0)
         {
             hr = E_FAIL;
         }
@@ -720,13 +1026,16 @@ TzSecureChannel::CreateEnrollmentAuthToken(
         temporaryUser = 0x70000000u | (randomUser & 0x0fffffffu);
 
         StoreUint32(request, GATEKEEPER_ENROLL_COMMAND);
-        StoreUint32(request + 4, temporaryUser);
-        StoreUint32(request + 24, 32);
-        StoreUint32(request + 28, sizeof(credential));
-        CopyMemory(request + 32, credential, sizeof(credential));
+        GatekeeperCborWriter enroll(request + 4, sizeof(request) - 4);
+        if (!enroll.Head(5, 2) || !enroll.Integer(3, temporaryUser) ||
+            !enroll.Bytes(8, credential, sizeof(credential)))
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            break;
+        }
         ULONG replyBytes = 0;
         hr = SendKeymasterCommand(
-            keymaster, request, 32 + sizeof(credential), reply, sizeof(reply), 12, &replyBytes
+            keymaster, request, 4 + enroll.Size(), reply, sizeof(reply), 8, &replyBytes
         );
         FpcTraceStatus("GatekeeperEnrollSend", hr, replyBytes);
         if (FAILED(hr))
@@ -735,40 +1044,37 @@ TzSecureChannel::CreateEnrollmentAuthToken(
         }
 
         INT32 result = -1;
-        UINT32 offset = 0;
-        UINT32 handleBytes = 0;
-        CopyMemory(&result, reply, sizeof(result));
-        CopyMemory(&offset, reply + 4, sizeof(offset));
-        CopyMemory(&handleBytes, reply + 8, sizeof(handleBytes));
-        FpcTraceStatus("GatekeeperEnrollResult", result, handleBytes);
-        if (result != 0)
+        const UCHAR *payload = NULL;
+        ULONG payloadBytes = 0;
+        ULONG handleBytes = 0;
+        hr = ReadGatekeeperReply(reply, replyBytes, &payload, &payloadBytes, &result);
+        enrolled = result == 0;
+        FpcTraceStatus("GatekeeperEnrollResult", result, payloadBytes);
+        if (SUCCEEDED(hr))
         {
-            hr = E_FAIL;
+            hr = DecodeGatekeeperHandle(
+                payload, payloadBytes, passwordHandle, sizeof(passwordHandle), &handleBytes
+            );
+        }
+        FpcTraceStatus("GatekeeperEnrollDecode", hr, handleBytes);
+        if (FAILED(hr))
+        {
             break;
         }
-        enrolled = TRUE;
-        if (offset < 12 || offset > replyBytes || handleBytes == 0 ||
-            handleBytes > replyBytes - offset || handleBytes > sizeof(passwordHandle))
-        {
-            hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-            break;
-        }
-        CopyMemory(passwordHandle, reply + offset, handleBytes);
 
         SecureZeroMemory(request, sizeof(request));
         SecureZeroMemory(reply, sizeof(reply));
         StoreUint32(request, GATEKEEPER_VERIFY_COMMAND);
-        StoreUint32(request + 4, temporaryUser);
-        StoreUint64(request + 8, Challenge);
-        StoreUint32(request + 16, 32);
-        StoreUint32(request + 20, handleBytes);
-        StoreUint32(request + 24, 32 + handleBytes);
-        StoreUint32(request + 28, sizeof(credential));
-        CopyMemory(request + 32, passwordHandle, handleBytes);
-        CopyMemory(request + 32 + handleBytes, credential, sizeof(credential));
+        GatekeeperCborWriter verify(request + 4, sizeof(request) - 4);
+        if (!verify.Head(5, 4) || !verify.Integer(3, temporaryUser) ||
+            !verify.Integer(4, Challenge) || !verify.Bytes(6, passwordHandle, handleBytes) ||
+            !verify.Bytes(9, credential, sizeof(credential)))
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            break;
+        }
         hr = SendKeymasterCommand(
-            keymaster, request, 32 + handleBytes + sizeof(credential), reply, sizeof(reply), 12,
-            &replyBytes
+            keymaster, request, 4 + verify.Size(), reply, sizeof(reply), 8, &replyBytes
         );
         FpcTraceStatus("GatekeeperVerifySend", hr, replyBytes);
         if (FAILED(hr))
@@ -777,25 +1083,18 @@ TzSecureChannel::CreateEnrollmentAuthToken(
         }
 
         result = -1;
-        offset = 0;
-        UINT32 tokenBytes = 0;
-        CopyMemory(&result, reply, sizeof(result));
-        CopyMemory(&offset, reply + 4, sizeof(offset));
-        CopyMemory(&tokenBytes, reply + 8, sizeof(tokenBytes));
-        FpcTraceStatus("GatekeeperVerifyResult", result, tokenBytes);
-        if (result != 0)
+        hr = ReadGatekeeperReply(reply, replyBytes, &payload, &payloadBytes, &result);
+        FpcTraceStatus("GatekeeperVerifyResult", result, payloadBytes);
+        if (SUCCEEDED(hr))
         {
-            hr = E_ACCESSDENIED;
+            hr = DecodeGatekeeperToken(payload, payloadBytes, Challenge, Token);
+        }
+        FpcTraceStatus("GatekeeperTokenDecode", hr);
+        if (FAILED(hr))
+        {
             break;
         }
-        if (offset < 12 || offset > replyBytes || tokenBytes != GATEKEEPER_AUTH_TOKEN_BYTES ||
-            tokenBytes > replyBytes - offset || tokenBytes > Capacity)
-        {
-            hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
-            break;
-        }
-        CopyMemory(Token, reply + offset, tokenBytes);
-        *Bytes = tokenBytes;
+        *Bytes = GATEKEEPER_AUTH_TOKEN_BYTES;
     } while (FALSE);
 
     if (enrolled)
