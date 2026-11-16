@@ -99,6 +99,8 @@ class FpcTee
     HRESULT
     ArmFingerUp();
     HRESULT
+    QualifyFingerDown(_Out_ BOOLEAN *Present);
+    HRESULT
     CheckFingerUp(_Out_ BOOLEAN *Released);
     HRESULT
     LoadEmptyDatabase();

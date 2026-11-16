@@ -71,7 +71,8 @@ FpcTee::Exchange(
     HRESULT hr = m_Channel->ExchangeShared(message, sizeof(message), &appResult);
     if (SUCCEEDED(hr) && appResult != 0 &&
         !(Group == FPC_TEE_GROUP_BIO && (Sub == 2 || (Sub == 4 && appResult == 12))) &&
-        !(Group == FPC_TEE_GROUP_SENSOR && (Sub == 4 || (Sub == 1 && appResult == 1))))
+        !(Group == FPC_TEE_GROUP_SENSOR && (Sub == 4 || ((Sub == 1 || Sub == 11) && appResult == 1))
+        ))
     {
         hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
@@ -226,7 +227,7 @@ FpcTee::CaptureImage(
     _Out_opt_ INT32 *TaStatus
 )
 {
-    UINT32 parameters[] = {1, 0, 0, 0};
+    UINT32 parameters[] = {0, 0, 0, 1};
     INT32 result = FPC_ERROR_IO;
     HRESULT hr =
         Exchange(FPC_TEE_GROUP_SENSOR, 4, parameters, sizeof(parameters), NULL, 0, &result);
@@ -253,6 +254,25 @@ HRESULT
 FpcTee::ArmFingerUp()
 {
     return Exchange(FPC_TEE_GROUP_SENSOR, 2, NULL, 0, NULL, 0, NULL);
+}
+
+HRESULT
+FpcTee::QualifyFingerDown(
+    _Out_ BOOLEAN *Present
+)
+{
+    if (Present == NULL)
+    {
+        return E_INVALIDARG;
+    }
+    *Present = FALSE;
+    INT32 result = FPC_ERROR_IO;
+    HRESULT hr = Exchange(FPC_TEE_GROUP_SENSOR, 11, NULL, 0, NULL, 0, &result);
+    if (SUCCEEDED(hr))
+    {
+        *Present = result == 1;
+    }
+    return hr;
 }
 
 HRESULT

@@ -1216,24 +1216,43 @@ FpcCaptureData(
                 Context->NeedFingerUp = FALSE;
             }
         }
-        if (SUCCEEDED(tzHr))
+        BOOLEAN fingerPresent = FALSE;
+        const ULONGLONG fingerDownDeadline = GetTickCount64() + 30000;
+        while (SUCCEEDED(tzHr))
         {
             ResetEvent(Context->FingerEvent);
             tzHr = Context->FpcTee.ArmFingerDown();
+            if (FAILED(tzHr))
+            {
+                break;
+            }
+            ULONGLONG now = GetTickCount64();
+            if (now >= fingerDownDeadline)
+            {
+                tzHr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+                break;
+            }
+            DWORD wait = WaitForCaptureEvent(
+                Request, ARRAYSIZE(events), events, (DWORD)(fingerDownDeadline - now)
+            );
+            if (wait != WAIT_OBJECT_0 + 3)
+            {
+                tzHr = HRESULT_FROM_WIN32(wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : ERROR_CANCELLED);
+                break;
+            }
+            tzHr = Context->FpcTee.QualifyFingerDown(&fingerPresent);
+            FpcTraceStatus("FingerDownQualification", tzHr, fingerPresent);
+            if (FAILED(tzHr) || fingerPresent)
+            {
+                break;
+            }
         }
-        DWORD waitResult = FAILED(tzHr)
-                               ? WAIT_FAILED
-                               : WaitForCaptureEvent(Request, ARRAYSIZE(events), events, 30000);
-        if (waitResult == WAIT_OBJECT_0 + 3)
+        if (fingerPresent && !WdfRequestIsCanceled(Request))
         {
             INT32 trustletStatus = 0;
             Context->NeedFingerUp = TRUE;
             tzHr = Context->FpcTee.CaptureImage(&trustletStatus);
             FpcTraceStatus("CaptureTaResult", trustletStatus, tzHr);
-        }
-        else if (SUCCEEDED(tzHr))
-        {
-            tzHr = HRESULT_FROM_WIN32(waitResult == WAIT_TIMEOUT ? ERROR_TIMEOUT : ERROR_CANCELLED);
         }
         if (WdfRequestIsCanceled(Request))
         {
