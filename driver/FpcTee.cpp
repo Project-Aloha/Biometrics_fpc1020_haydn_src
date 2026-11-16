@@ -532,8 +532,36 @@ FpcTee::Identify(
     _Out_opt_ UINT32 *TemplateId
 )
 {
+    if (FingerId != NULL)
+    {
+        *FingerId = 0;
+    }
+    if (TemplateId != NULL)
+    {
+        *TemplateId = 0;
+    }
     UINT32 fingerId = 0;
     HRESULT hr = Exchange(FPC_TEE_GROUP_BIO, 4, NULL, 0, &fingerId, sizeof(fingerId), TaStatus);
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+    UINT32 updated = 0;
+    INT32 finishStatus = FPC_ERROR_IO;
+    hr = Exchange(FPC_TEE_GROUP_BIO, 5, NULL, 0, &updated, sizeof(updated), &finishStatus);
+    FpcTraceStatus("IdentifyComplete", finishStatus, hr);
+    if (FAILED(hr))
+    {
+        if (TaStatus != NULL)
+        {
+            *TaStatus = finishStatus;
+        }
+        return hr;
+    }
+    if (updated > 1)
+    {
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
     if (SUCCEEDED(hr))
     {
         if (FingerId != NULL)
