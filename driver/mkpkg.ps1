@@ -20,7 +20,7 @@ $root = Split-Path -Parent $here
 $arch = 'ARM64'
 $suffix = ''
 if ($Configuration -eq 'Debug') { $suffix = '-Debug' }
-if ($AndroidDatabaseFile) { $suffix += '-Android-Private-1.0.20' }
+if ($AndroidDatabaseFile) { $suffix += '-Android-Private-1.0.24' }
 $outDir = Join-Path $root ("out\WinFpcDriver" + $suffix)
 
 function ConvertTo-AndroidPackageInf([string]$infText) {
@@ -43,7 +43,7 @@ function ConvertTo-AndroidPackageInf([string]$infText) {
         throw 'Expected one DriverVer entry'
     }
     $infText = [regex]::Replace($infText, $versionPattern,
-        'DriverVer   = 11/16/2026, 1.0.20.0')
+        'DriverVer   = 11/16/2026, 1.0.24.0')
     $sections = @'
 [AndroidEnrollment_AddReg]
 HKR,,AndroidEnrollment,0x00010001,1
