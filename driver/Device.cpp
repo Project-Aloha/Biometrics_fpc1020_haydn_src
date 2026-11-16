@@ -1188,11 +1188,8 @@ FpcCaptureData(
         }
         if (SUCCEEDED(tzHr))
         {
+            ResetEvent(Context->FingerEvent);
             tzHr = Context->FpcTee.ArmFingerDown();
-            if (SUCCEEDED(tzHr))
-            {
-                ResetEvent(Context->FingerEvent);
-            }
         }
         DWORD waitResult = FAILED(tzHr)
                                ? WAIT_FAILED
