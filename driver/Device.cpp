@@ -317,6 +317,41 @@ HrToNt(
     return STATUS_UNSUCCESSFUL;
 }
 
+DWORD
+WaitForCaptureEvent(
+    _In_ WDFREQUEST Request,
+    _In_ DWORD Count,
+    _In_reads_(Count) const HANDLE *Events,
+    _In_ DWORD Timeout
+)
+{
+    const DWORD cancelPollMilliseconds = 100;
+    const ULONGLONG deadline = GetTickCount64() + Timeout;
+    for (;;)
+    {
+        if (WdfRequestIsCanceled(Request))
+        {
+            return WAIT_OBJECT_0;
+        }
+        ULONGLONG now = GetTickCount64();
+        if (now >= deadline)
+        {
+            return WAIT_TIMEOUT;
+        }
+        ULONGLONG remaining = deadline - now;
+        DWORD wait = remaining > cancelPollMilliseconds ? cancelPollMilliseconds : (DWORD)remaining;
+        DWORD result = WaitForMultipleObjects(Count, Events, FALSE, wait);
+        if (WdfRequestIsCanceled(Request))
+        {
+            return WAIT_OBJECT_0;
+        }
+        if (result != WAIT_TIMEOUT)
+        {
+            return result;
+        }
+    }
+}
+
 } // unnamed namespace
 
 //
@@ -1143,11 +1178,6 @@ FpcCaptureData(
         ResetEvent(Context->FingerEvent);
         ResetEvent(Context->CancelEvent);
         ResetEvent(Context->CancelDoneEvent);
-        status = WdfRequestMarkCancelableEx(Request, EvtCaptureCancel);
-        if (!NT_SUCCESS(status))
-        {
-            return status;
-        }
         HRESULT tzHr = S_OK;
         HANDLE events[] = {
             Context->CancelEvent, Context->StopEvent, Context->FileClosedEvent, Context->FingerEvent
@@ -1171,8 +1201,8 @@ FpcCaptureData(
                 ULONGLONG now = GetTickCount64();
                 DWORD wait = now >= deadline
                                  ? WAIT_TIMEOUT
-                                 : WaitForMultipleObjects(
-                                       ARRAYSIZE(events), events, FALSE, (DWORD)(deadline - now)
+                                 : WaitForCaptureEvent(
+                                       Request, ARRAYSIZE(events), events, (DWORD)(deadline - now)
                                    );
                 if (wait != WAIT_OBJECT_0 + 3)
                 {
@@ -1193,7 +1223,7 @@ FpcCaptureData(
         }
         DWORD waitResult = FAILED(tzHr)
                                ? WAIT_FAILED
-                               : WaitForMultipleObjects(ARRAYSIZE(events), events, FALSE, 30000);
+                               : WaitForCaptureEvent(Request, ARRAYSIZE(events), events, 30000);
         if (waitResult == WAIT_OBJECT_0 + 3)
         {
             INT32 trustletStatus = 0;
@@ -1205,17 +1235,10 @@ FpcCaptureData(
         {
             tzHr = HRESULT_FROM_WIN32(waitResult == WAIT_TIMEOUT ? ERROR_TIMEOUT : ERROR_CANCELLED);
         }
-        NTSTATUS cancelStatus = WdfRequestUnmarkCancelable(Request);
-        if (cancelStatus == STATUS_CANCELLED)
+        if (WdfRequestIsCanceled(Request))
         {
-            WaitForSingleObject(Context->CancelDoneEvent, INFINITE);
             FpcDisconnectTrustzone(Context);
             return STATUS_CANCELLED;
-        }
-        if (!NT_SUCCESS(cancelStatus))
-        {
-            FpcDisconnectTrustzone(Context);
-            return cancelStatus;
         }
         if (FAILED(tzHr) || WaitForSingleObject(Context->StopEvent, 0) == WAIT_OBJECT_0 ||
             WaitForSingleObject(Context->FileClosedEvent, 0) == WAIT_OBJECT_0)
