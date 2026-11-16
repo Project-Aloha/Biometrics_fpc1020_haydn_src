@@ -106,6 +106,8 @@ class FpcTee
     ExportDatabase(_Outptr_result_bytebuffer_(*Bytes) UCHAR **Data, _Out_ ULONG *Bytes);
     HRESULT
     ImportDatabase(_In_reads_bytes_(Bytes) const UCHAR *Data, _In_ ULONG Bytes);
+    HRESULT
+    RetainTemplate(_In_ UINT32 FingerId);
 
     //
     // Enrollment / identification (match-on-device).

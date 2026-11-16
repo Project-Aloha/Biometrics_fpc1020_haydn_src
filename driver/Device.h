@@ -62,6 +62,8 @@ typedef struct _DEVICE_CONTEXT
     BOOLEAN EnrollmentActive;
     BOOLEAN EnrollmentComplete;
     BOOLEAN EnrollmentFinalized;
+    BOOLEAN AndroidEnrollment;
+    UINT32 AndroidFingerId;
     UINT32 EnrollmentRemaining;
     volatile LONG OpenIdleReference;
     HANDLE FileClosedEvent;

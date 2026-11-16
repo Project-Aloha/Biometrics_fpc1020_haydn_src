@@ -22,6 +22,7 @@ Environment:
 #include "internal.h"
 #include "Device.h"
 #include <objbase.h>
+#include <aclapi.h>
 
 //
 // Local helpers.
@@ -29,6 +30,249 @@ Environment:
 
 namespace
 {
+
+HRESULT
+CheckAndroidDatabaseAccess(
+    _In_ HANDLE File
+)
+{
+    PSECURITY_DESCRIPTOR descriptor = NULL;
+    PSID owner = NULL;
+    PACL dacl = NULL;
+    DWORD error = GetSecurityInfo(
+        File, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION, &owner, NULL,
+        &dacl, NULL, &descriptor
+    );
+    if (error != ERROR_SUCCESS)
+    {
+        return HRESULT_FROM_WIN32(error);
+    }
+    UCHAR systemSid[SECURITY_MAX_SID_SIZE] = {};
+    UCHAR adminSid[SECURITY_MAX_SID_SIZE] = {};
+    UCHAR serviceSid[SECURITY_MAX_SID_SIZE] = {};
+    DWORD systemBytes = sizeof(systemSid);
+    DWORD adminBytes = sizeof(adminSid);
+    DWORD serviceBytes = sizeof(serviceSid);
+    HRESULT hr = E_ACCESSDENIED;
+    if (CreateWellKnownSid(WinLocalSystemSid, NULL, systemSid, &systemBytes) &&
+        CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, adminSid, &adminBytes) &&
+        CreateWellKnownSid(WinLocalServiceSid, NULL, serviceSid, &serviceBytes) && owner != NULL &&
+        (EqualSid(owner, systemSid) || EqualSid(owner, adminSid)) && dacl != NULL &&
+        IsValidAcl(dacl))
+    {
+        hr = S_OK;
+        for (DWORD index = 0; index < dacl->AceCount; ++index)
+        {
+            PVOID entry = NULL;
+            if (!GetAce(dacl, index, &entry))
+            {
+                hr = E_ACCESSDENIED;
+                break;
+            }
+            const ACE_HEADER *header = (const ACE_HEADER *)entry;
+            if (header->AceType == ACCESS_DENIED_ACE_TYPE)
+            {
+                continue;
+            }
+            if (header->AceType != ACCESS_ALLOWED_ACE_TYPE ||
+                header->AceSize < sizeof(ACCESS_ALLOWED_ACE))
+            {
+                hr = E_ACCESSDENIED;
+                break;
+            }
+            const ACCESS_ALLOWED_ACE *allowed = (const ACCESS_ALLOWED_ACE *)entry;
+            PSID principal = (PSID)&allowed->SidStart;
+            const DWORD sidOffset = FIELD_OFFSET(ACCESS_ALLOWED_ACE, SidStart);
+            const DWORD readAccess =
+                FILE_GENERIC_READ | FILE_GENERIC_EXECUTE | GENERIC_READ | GENERIC_EXECUTE;
+            if (header->AceSize < sidOffset + 8 ||
+                8u + 4u * ((const UCHAR *)principal)[1] > header->AceSize - sidOffset ||
+                !IsValidSid(principal) ||
+                (!EqualSid(principal, systemSid) && !EqualSid(principal, adminSid) &&
+                 !(EqualSid(principal, serviceSid) && (allowed->Mask & ~readAccess) == 0)))
+            {
+                hr = E_ACCESSDENIED;
+                break;
+            }
+        }
+    }
+    LocalFree(descriptor);
+    return hr;
+}
+
+HRESULT
+ReadAndroidEnrollmentDatabase(
+    _In_ WDFREQUEST Request,
+    _Outptr_result_bytebuffer_(*Bytes) UCHAR **Data,
+    _Out_ ULONG *Bytes
+)
+{
+    *Data = NULL;
+    *Bytes = 0;
+    WDFKEY key = NULL;
+    NTSTATUS status = WdfDeviceOpenRegistryKey(
+        WdfIoQueueGetDevice(WdfRequestGetIoQueue(Request)), PLUGPLAY_REGKEY_DRIVER, KEY_READ,
+        WDF_NO_OBJECT_ATTRIBUTES, &key
+    );
+    FpcTraceStatus("AndroidConfigOpen", status);
+    if (!NT_SUCCESS(status))
+    {
+        return status == STATUS_OBJECT_NAME_NOT_FOUND ? S_FALSE : HRESULT_FROM_NT(status);
+    }
+    DECLARE_CONST_UNICODE_STRING(enableName, L"AndroidEnrollment");
+    ULONG enabled = 0;
+    status = WdfRegistryQueryULong(key, &enableName, &enabled);
+    FpcTraceStatus("AndroidConfigEnable", status, enabled);
+    if (status == STATUS_OBJECT_NAME_NOT_FOUND || (NT_SUCCESS(status) && enabled == 0))
+    {
+        WdfRegistryClose(key);
+        return S_FALSE;
+    }
+    if (!NT_SUCCESS(status))
+    {
+        WdfRegistryClose(key);
+        return HRESULT_FROM_NT(status);
+    }
+    if (enabled != 1)
+    {
+        WdfRegistryClose(key);
+        return HRESULT_FROM_WIN32(ERROR_BAD_CONFIGURATION);
+    }
+    WDFSTRING path = NULL;
+    status = WdfStringCreate(NULL, WDF_NO_OBJECT_ATTRIBUTES, &path);
+    if (NT_SUCCESS(status))
+    {
+        DECLARE_CONST_UNICODE_STRING(pathName, L"AndroidDatabasePath");
+        status = WdfRegistryQueryString(key, &pathName, path);
+    }
+    FpcTraceStatus("AndroidConfigPath", status);
+    WdfRegistryClose(key);
+    if (!NT_SUCCESS(status))
+    {
+        if (path != NULL)
+        {
+            WdfObjectDelete(path);
+        }
+        return HRESULT_FROM_NT(status);
+    }
+    UNICODE_STRING name;
+    WdfStringGetUnicodeString(path, &name);
+    HRESULT hr = HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
+    HANDLE file = INVALID_HANDLE_VALUE;
+    UCHAR *data = NULL;
+    ULONG size = 0;
+    do
+    {
+        if (name.Length < 4 * sizeof(WCHAR) || name.Buffer[1] != L':' || name.Buffer[2] != L'\\' ||
+            !((name.Buffer[0] >= L'A' && name.Buffer[0] <= L'Z') ||
+              (name.Buffer[0] >= L'a' && name.Buffer[0] <= L'z')))
+        {
+            break;
+        }
+        BOOL invalidPath = FALSE;
+        for (USHORT index = 3; index < name.Length / sizeof(WCHAR); ++index)
+        {
+            if (name.Buffer[index] == L':' || name.Buffer[index] == L'\0')
+            {
+                invalidPath = TRUE;
+                break;
+            }
+        }
+        if (invalidPath)
+        {
+            break;
+        }
+        WCHAR root[] = {name.Buffer[0], L':', L'\\', L'\0'};
+        if (GetDriveTypeW(root) != DRIVE_FIXED)
+        {
+            break;
+        }
+        file = CreateFileW(
+            name.Buffer, GENERIC_READ | READ_CONTROL, FILE_SHARE_READ, NULL, OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, NULL
+        );
+        if (file == INVALID_HANDLE_VALUE)
+        {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            break;
+        }
+        WCHAR finalPath[512] = {};
+        DWORD finalChars = GetFinalPathNameByHandleW(
+            file, finalPath, ARRAYSIZE(finalPath), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS
+        );
+        if (finalChars == 0)
+        {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            break;
+        }
+        if (finalChars >= ARRAYSIZE(finalPath) || finalChars < 7 || finalPath[0] != L'\\' ||
+            finalPath[1] != L'\\' || finalPath[2] != L'?' || finalPath[3] != L'\\' ||
+            finalPath[5] != L':' || finalPath[6] != L'\\')
+        {
+            break;
+        }
+        WCHAR finalRoot[] = {finalPath[4], L':', L'\\', L'\0'};
+        if (GetDriveTypeW(finalRoot) != DRIVE_FIXED)
+        {
+            break;
+        }
+        FILE_ATTRIBUTE_TAG_INFO attributes = {};
+        LARGE_INTEGER length = {};
+        if (!GetFileInformationByHandleEx(
+                file, FileAttributeTagInfo, &attributes, sizeof(attributes)
+            ) ||
+            !GetFileSizeEx(file, &length))
+        {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            break;
+        }
+        if ((attributes.FileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
+            ) != 0 ||
+            length.QuadPart < sizeof(UINT32) || length.QuadPart > BFP_MAX_DATABASE_BYTES)
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            break;
+        }
+        hr = CheckAndroidDatabaseAccess(file);
+        if (FAILED(hr))
+        {
+            break;
+        }
+        size = (ULONG)length.QuadPart;
+        data = (UCHAR *)HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size);
+        if (data == NULL)
+        {
+            hr = E_OUTOFMEMORY;
+            break;
+        }
+        DWORD read = 0;
+        if (!ReadFile(file, data, size, &read, NULL))
+        {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+            break;
+        }
+        if (read != size)
+        {
+            hr = HRESULT_FROM_WIN32(ERROR_HANDLE_EOF);
+            break;
+        }
+        *Data = data;
+        *Bytes = size;
+        data = NULL;
+        hr = S_OK;
+    } while (FALSE);
+    if (data != NULL)
+    {
+        SecureZeroMemory(data, size);
+        HeapFree(GetProcessHeap(), 0, data);
+    }
+    if (file != INVALID_HANDLE_VALUE)
+    {
+        CloseHandle(file);
+    }
+    WdfObjectDelete(path);
+    return hr;
+}
 
 class SessionGuard
 {
@@ -389,6 +633,8 @@ FpcDisconnectTrustzone(
     Context->EnrollmentActive = FALSE;
     Context->EnrollmentComplete = FALSE;
     Context->EnrollmentFinalized = FALSE;
+    Context->AndroidEnrollment = FALSE;
+    Context->AndroidFingerId = 0;
     Context->EnrollmentRemaining = 0;
     SecureZeroMemory(&Context->CaptureToken, sizeof(Context->CaptureToken));
     HRESULT hr = CloseChannel ? Context->SecureChannel.Disconnect()
@@ -1131,14 +1377,33 @@ FpcControlUnit(
         {
             return STATUS_INVALID_DEVICE_STATE;
         }
-        tzHr = Context->FpcTee.LoadEmptyDatabase();
-        if (SUCCEEDED(tzHr))
+        UCHAR *androidDatabase = NULL;
+        ULONG androidBytes = 0;
+        tzHr = ReadAndroidEnrollmentDatabase(Request, &androidDatabase, &androidBytes);
+        FpcTraceStatus("AndroidDatabaseRead", tzHr, androidBytes);
+        Context->AndroidEnrollment = tzHr == S_OK;
+        Context->AndroidFingerId = 0;
+        if (tzHr == S_OK)
         {
-            tzHr = Context->FpcTee.AuthorizeEnrollment();
+            tzHr = Context->FpcTee.ImportDatabase(androidDatabase, androidBytes);
+            FpcTraceStatus("AndroidDatabaseImport", tzHr);
         }
-        if (SUCCEEDED(tzHr))
+        else if (tzHr == S_FALSE)
         {
-            tzHr = Context->FpcTee.BeginEnrol();
+            tzHr = Context->FpcTee.LoadEmptyDatabase();
+            if (SUCCEEDED(tzHr))
+            {
+                tzHr = Context->FpcTee.AuthorizeEnrollment();
+            }
+            if (SUCCEEDED(tzHr))
+            {
+                tzHr = Context->FpcTee.BeginEnrol();
+            }
+        }
+        if (androidDatabase != NULL)
+        {
+            SecureZeroMemory(androidDatabase, androidBytes);
+            HeapFree(GetProcessHeap(), 0, androidDatabase);
         }
         if (FAILED(tzHr))
         {
@@ -1176,7 +1441,55 @@ FpcControlUnit(
         }
         Context->CaptureReady = FALSE;
 
-        tzHr = Context->FpcTee.Enrol(&taStatus, &remaining);
+        if (Context->AndroidEnrollment)
+        {
+            UINT32 fingerId = 0;
+            UINT32 templateId = 0;
+            tzHr = Context->FpcTee.Identify(&taStatus, &fingerId, &templateId);
+            FpcTraceStatus("AndroidEnrollmentMatch", tzHr, taStatus);
+            if (SUCCEEDED(tzHr) && fingerId == 0)
+            {
+                tzHr = WINBIO_E_BAD_CAPTURE;
+            }
+            else if (SUCCEEDED(tzHr) && templateId != fingerId)
+            {
+                tzHr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+            else if (SUCCEEDED(tzHr) && Context->AndroidFingerId == 0)
+            {
+                tzHr = Context->FpcTee.RetainTemplate(fingerId);
+                FpcTraceStatus("AndroidEnrollmentRetain", tzHr);
+                if (SUCCEEDED(tzHr))
+                {
+                    Context->AndroidFingerId = fingerId;
+                    remaining = 1;
+                    taStatus = FPC_STATUS_ENROLL_PROGRESS;
+                }
+            }
+            else if (SUCCEEDED(tzHr))
+            {
+                if (fingerId != Context->AndroidFingerId)
+                {
+                    tzHr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+                }
+                else
+                {
+                    taStatus = FPC_ERROR_NONE;
+                }
+            }
+            if (tzHr == WINBIO_E_BAD_CAPTURE)
+            {
+                remaining = 1;
+            }
+            else if (FAILED(tzHr))
+            {
+                FpcDisconnectTrustzone(Context);
+            }
+        }
+        else
+        {
+            tzHr = Context->FpcTee.Enrol(&taStatus, &remaining);
+        }
         FpcTraceStatus("EnrolTaResult", taStatus, tzHr);
         if (SUCCEEDED(tzHr) && taStatus == FPC_STATUS_ENROLL_TOO_SIMILAR &&
             remaining == Context->EnrollmentRemaining)
@@ -1228,7 +1541,16 @@ FpcControlUnit(
         BFP_ENROLL_COMMIT commit = {};
         UCHAR *database = NULL;
         ULONG databaseBytes = 0;
-        tzHr = Context->FpcTee.EndEnrol(&commit.TemplateId, &commit.FingerId);
+        if (Context->AndroidEnrollment)
+        {
+            commit.TemplateId = Context->AndroidFingerId;
+            commit.FingerId = Context->AndroidFingerId;
+            tzHr = commit.FingerId == 0 ? E_NOT_VALID_STATE : S_OK;
+        }
+        else
+        {
+            tzHr = Context->FpcTee.EndEnrol(&commit.TemplateId, &commit.FingerId);
+        }
         if (SUCCEEDED(tzHr))
         {
             tzHr = Context->FpcTee.ExportDatabase(&database, &databaseBytes);

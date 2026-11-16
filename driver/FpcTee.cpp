@@ -383,6 +383,71 @@ FpcTee::ImportDatabase(
 }
 
 HRESULT
+FpcTee::RetainTemplate(
+    _In_ UINT32 FingerId
+)
+{
+    if (FingerId == 0)
+    {
+        return E_INVALIDARG;
+    }
+    UINT32 capacity = 25;
+    UINT32 response[26] = {};
+    HRESULT hr = Exchange(
+        FPC_TEE_GROUP_BIO, 8, &capacity, sizeof(capacity), response, sizeof(response), NULL
+    );
+    if (FAILED(hr))
+    {
+        return hr;
+    }
+    if (response[0] == 0 || response[0] > capacity)
+    {
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    BOOL found = FALSE;
+    for (UINT32 index = 1; index <= response[0]; ++index)
+    {
+        if (response[index] == 0)
+        {
+            return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+        }
+        for (UINT32 previous = 1; previous < index; ++previous)
+        {
+            if (response[previous] == response[index])
+            {
+                return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+            }
+        }
+        found = found || response[index] == FingerId;
+    }
+    if (!found)
+    {
+        return HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    for (UINT32 index = 1; index <= response[0]; ++index)
+    {
+        if (response[index] == FingerId)
+        {
+            continue;
+        }
+        hr = Exchange(FPC_TEE_GROUP_BIO, 9, &response[index], sizeof(UINT32), NULL, 0, NULL);
+        if (FAILED(hr))
+        {
+            return hr;
+        }
+    }
+    SecureZeroMemory(response, sizeof(response));
+    hr = Exchange(
+        FPC_TEE_GROUP_BIO, 8, &capacity, sizeof(capacity), response, sizeof(response), NULL
+    );
+    if (SUCCEEDED(hr) && (response[0] != 1 || response[1] != FingerId))
+    {
+        hr = HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+    }
+    return hr;
+}
+
+HRESULT
 FpcTee::TransferDatabase(
     _In_ BOOLEAN Import,
     _Inout_updates_bytes_(Bytes) UCHAR *Data,
